@@ -87,6 +87,23 @@ static BOOL is_recycle_path(const wchar_t* path)
     return FALSE;
 }
 
+/* 纯文本/图片类文件不进入云端病毒库检查：这些文件本身不可执行，
+   按大小命中只会制造误报 */
+static BOOL is_plaintext_ext(const wchar_t* path)
+{
+    static const wchar_t* exts[] = {
+        L".txt", L".pdf", L".png", L".jpg", L".jpeg", L".gif", L".bmp",
+        L".log", L".md", L".ini", L".csv", L".xml", L".json", L".webp",
+        L".ico", L".svg", L".htm", L".html", L".rtf", L".doc", L".docx",
+        L".xls", L".xlsx", L".ppt", L".pptx", L".wav", L".mp3", L".mp4", L".avi"
+    };
+    const wchar_t* ext = wcsrchr(path, L'.');
+    if (!ext) return FALSE;
+    for (int i = 0; i < (int)(sizeof(exts) / sizeof(exts[0])); i++)
+        if (_wcsicmp(ext, exts[i]) == 0) return TRUE;
+    return FALSE;
+}
+
 static WILD_ENTRY g_wild[MAX_WILD];
 static int g_wildCount = 0;
 static FILETIME g_wildStamp = {0, 0};
@@ -212,35 +229,105 @@ static void mark_alerted(const wchar_t* path)
     g_alertedCount++;
 }
 
-/* 映像劫持：让被拦截的程序启动时显示“因为疑似病毒而无法运行” */
+/* 映像劫持：让被拦截的程序启动时显示“因为疑似病毒而无法运行”。
+   走统一入口并登记“自身写入”，避免被映像劫持防护误报。 */
 static void image_hijack_block(const wchar_t* path)
 {
-    const wchar_t* base = wcsrchr(path, L'\\');
-    base = base ? base + 1 : path;
-    if (!base || !*base) return;
+    bd_set_ifeo_block(path, TRUE);
+}
 
-    wchar_t appExe[MAX_PATH];
-    bd_get_app_file(L"BDProtect.exe", appExe, MAX_PATH);
+/* 被拦截的文件长期锁定会导致用户删不掉：锁定最多 360 秒，
+   之后（或重启后）自动清除被拦截的文件并解除映像劫持。
+   锁定清单持久化到 locked_files.txt（路径<TAB>截止时间戳），
+   重启时清理到期条目。 */
+#define LOCK_TTL_MS 360000
+#define LOCK_LIST_FILE bd_cache_path(L"locked_files.txt")
 
-    wchar_t regPath[512];
-    swprintf(regPath, 512,
-             L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\%s",
-             base);
-
-    wchar_t debugger[MAX_PATH + 32];
-    swprintf(debugger, MAX_PATH + 32, L"\"%s\" /blocked", appExe);
-
-    HKEY hKey;
-    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, regPath, 0, NULL, 0,
-                        KEY_WRITE | KEY_WOW64_64KEY, NULL, &hKey, NULL) == ERROR_SUCCESS) {
-        RegSetValueExW(hKey, L"Debugger", 0, REG_SZ, (const BYTE*)debugger,
-                       (DWORD)((wcslen(debugger) + 1) * sizeof(wchar_t)));
-        RegCloseKey(hKey);
-        bd_log(L"[Cloud] 已映像劫持: %s", base);
+static void locked_list_add(const wchar_t* path)
+{
+    FILE* f = _wfopen(LOCK_LIST_FILE, L"a, ccs=UTF-8");
+    if (f) {
+        unsigned long long expire = (unsigned long long)time(NULL) + LOCK_TTL_MS / 1000;
+        fwprintf(f, L"%s\t%llu\n", path, expire);
+        fclose(f);
     }
 }
 
-/* 无限读取：长期持有句柄并循环读取，阻止文件被修改或删除 */
+static void locked_list_remove(const wchar_t* path)
+{
+    FILE* f = _wfopen(LOCK_LIST_FILE, L"r, ccs=UTF-8");
+    if (!f) return;
+    wchar_t line[MAX_PATH * 2];
+    wchar_t** keep = NULL;
+    int n = 0, cap = 64;
+    keep = (wchar_t**)malloc(sizeof(wchar_t*) * cap);
+    if (!keep) { fclose(f); return; }
+    while (fgetws(line, MAX_PATH * 2, f)) {
+        wchar_t* tab = wcschr(line, L'\t');
+        if (!tab) continue;   /* 格式错误的行直接丢弃 */
+        *tab = 0;
+        if (_wcsicmp(line, path) == 0) continue;
+        *tab = L'\t';
+        if (n == cap) {
+            cap *= 2;
+            wchar_t** nl = (wchar_t**)realloc(keep, sizeof(wchar_t*) * cap);
+            if (!nl) break;
+            keep = nl;
+        }
+        keep[n] = (wchar_t*)malloc((wcslen(line) + 1) * sizeof(wchar_t));
+        if (!keep[n]) break;
+        wcscpy(keep[n], line);
+        n++;
+    }
+    fclose(f);
+    f = _wfopen(LOCK_LIST_FILE, L"w, ccs=UTF-8");
+    if (f) {
+        for (int i = 0; i < n; i++) fwprintf(f, L"%s", keep[i]);
+        fclose(f);
+    }
+    for (int i = 0; i < n; i++) free(keep[i]);
+    free(keep);
+}
+
+/* 清除被拦截的文件本体并解除映像劫持 */
+static void purge_locked_file(const wchar_t* path)
+{
+    SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+    if (DeleteFileW(path)) {
+        bd_log(L"[Cloud] 锁定期满，已清除拦截文件: %s", path);
+        bd_record_add(L"云端病毒库", path, L"拦截文件已清除");
+    }
+    bd_set_ifeo_block(path, FALSE);
+}
+
+/* 启动时清理：到期的锁定文件直接清除，不再重新锁定 */
+static void purge_expired_locks(void)
+{
+    FILE* f = _wfopen(LOCK_LIST_FILE, L"r, ccs=UTF-8");
+    if (!f) return;
+    wchar_t line[MAX_PATH * 2];
+    unsigned long long now = (unsigned long long)time(NULL);
+    wchar_t paths[128][MAX_PATH];
+    int cnt = 0;
+    while (fgetws(line, MAX_PATH * 2, f) && cnt < 128) {
+        wchar_t* tab = wcschr(line, L'\t');
+        if (!tab) continue;
+        *tab = 0;
+        unsigned long long expire = (unsigned long long)_wcstoui64(tab + 1, NULL, 10);
+        if (expire <= now) {
+            wcsncpy(paths[cnt], line, MAX_PATH - 1);
+            paths[cnt][MAX_PATH - 1] = 0;
+            cnt++;
+        }
+    }
+    fclose(f);
+    for (int i = 0; i < cnt; i++) {
+        purge_locked_file(paths[i]);
+        locked_list_remove(paths[i]);
+    }
+}
+
+/* 限时读取：持有句柄锁定文件最多 360 秒，期满后自动清除拦截文件 */
 typedef struct { wchar_t path[MAX_PATH]; } LOCK_ARG;
 
 static DWORD WINAPI lock_file_thread(LPVOID p)
@@ -248,16 +335,25 @@ static DWORD WINAPI lock_file_thread(LPVOID p)
     LOCK_ARG* arg = (LOCK_ARG*)p;
     HANDLE h = CreateFileW(arg->path, GENERIC_READ, FILE_SHARE_READ, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    free(arg);
-    if (h == INVALID_HANDLE_VALUE) return 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        locked_list_remove(arg->path);
+        free(arg);
+        return 0;
+    }
 
     BYTE buf[4096];
-    while (1) {
+    DWORD start = GetTickCount();
+    while (GetTickCount() - start < LOCK_TTL_MS) {
         DWORD r = 0;
         SetFilePointer(h, 0, NULL, FILE_BEGIN);
         ReadFile(h, buf, sizeof(buf), &r, NULL);
         Sleep(1000);
     }
+    CloseHandle(h);
+    /* 锁定期满：清除被拦截的文件，用户不再被“删不掉”困扰 */
+    purge_locked_file(arg->path);
+    locked_list_remove(arg->path);
+    free(arg);
     return 0;
 }
 
@@ -267,6 +363,7 @@ static void lock_file(const wchar_t* path)
     if (!arg) return;
     wcsncpy(arg->path, path, MAX_PATH - 1);
     arg->path[MAX_PATH - 1] = 0;
+    locked_list_add(path);
     CreateThread(NULL, 0, lock_file_thread, arg, 0, NULL);
 }
 
@@ -298,6 +395,16 @@ static void check_file(const wchar_t* path)
     if (!g_bCloudPrt || g_bPaused) return;
     /* 本软件自己的安装目录/缓存目录（含 FileBackup 里的病毒副本）永不检测 */
     if (bd_is_own_path(path)) return;
+    /* 勒索探针文件不参与扫描 */
+    if (bd_is_probe_path(path)) return;
+    /* 2.0.2：云端病毒库只比对 .exe。文档/图片/音视频/压缩包一律不再算 MD5、
+       不再上传比对，避免拖慢磁盘与把正常文件报成疑似。 */
+    {
+        const wchar_t* ext = wcsrchr(path, L'.');
+        if (!ext || _wcsicmp(ext, L".exe") != 0) return;
+    }
+    /* 纯文本/图片类文件不检查 */
+    if (is_plaintext_ext(path)) return;
     /* 启动静默期内不扫描、不记录，避免在用户看不到弹窗时静默拦截文件 */
     if (bd_popup_grace_active()) return;
     if (was_alerted(path)) return;
@@ -578,6 +685,7 @@ void bd_cloud_monitor_start(void)
 {
     scan_init();
     bd_ensure_store_dir();
+    purge_expired_locks();   /* 清理上次拦截后锁定到期的文件 */
 
     /* 每个固定磁盘启动一个实时监控线程 */
     DWORD mask = GetLogicalDrives();
@@ -593,4 +701,36 @@ void bd_cloud_monitor_start(void)
 
     CreateThread(NULL, 0, slow_scan_thread, NULL, 0, NULL);
     CreateThread(NULL, 0, trial_thread, NULL, 0, NULL);
+}
+
+/* 供内核驱动客户端在“程序启动前”做单文件云查。
+   返回 0 无命中 / 1 精确命中 / 2 疑似命中；命中时 outName 写入病毒名。 */
+int bd_cloud_check_file(const wchar_t* path, wchar_t* outName, int cap)
+{
+    if (outName && cap > 0) outName[0] = 0;
+    if (!path || bd_is_own_path(path) || bd_is_probe_path(path)) return 0;
+
+    /* 2.0.2：云端病毒库只比对可执行文件（.exe）。
+       原来对文档、图片、音视频、压缩包一律算 MD5 再上传比对，
+       既拖慢磁盘与网络，也容易把正常文件报成疑似。 */
+    const wchar_t* ext = wcsrchr(path, L'.');
+    if (!ext || _wcsicmp(ext, L".exe") != 0) return 0;
+
+    unsigned long long size = get_file_size(path);
+    if (size == (unsigned long long)-1) return 0;
+
+    load_wildlist();
+    if (g_wildCount == 0) return 0;
+
+    wchar_t hash[33] = {0};
+    bd_file_md5(path, hash, 33);
+
+    const wchar_t* name = NULL;
+    int level = match_wildlist(size, hash, &name);
+    if (level == MATCH_NONE) return 0;
+    if (outName && name) {
+        wcsncpy(outName, name, cap - 1);
+        outName[cap - 1] = 0;
+    }
+    return level;
 }

@@ -547,7 +547,7 @@ void RegisterUninstall() {
     if (res == ERROR_SUCCESS) {
         const wchar_t* displayName  = L"XDH防护控制中心";
         const wchar_t* publisher    = L"XDH Team";
-        const wchar_t* displayVer   = L"1.0.4.0";
+        const wchar_t* displayVer   = L"2.0.2.0";
         wchar_t uninstallStr[MAX_PATH + 16], displayIcon[MAX_PATH], installLoc[MAX_PATH];
         swprintf(uninstallStr, MAX_PATH + 16, L"\"%s\\Uninstall.exe\"", g_InstallDir);
         swprintf(displayIcon, MAX_PATH, L"%s\\main.ico", g_InstallDir);

@@ -3,6 +3,7 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include <wincrypt.h>
+#include <tlhelp32.h>
 
 /* ============ 路径辅助 ============ */
 
@@ -328,6 +329,64 @@ BOOL bd_is_own_path(const wchar_t* path)
     return FALSE;
 }
 
+/* 大小写不敏感的子串查找 */
+static BOOL wcs_contains_ci(const wchar_t* hay, const wchar_t* needle)
+{
+    size_t nl = wcslen(needle);
+    if (!hay || !nl) return FALSE;
+    for (const wchar_t* p = hay; *p; p++)
+        if (_wcsnicmp(p, needle, nl) == 0) return TRUE;
+    return FALSE;
+}
+
+/* 判断一段“值数据 / 命令行 / 映像路径 / 键名”文本是否出自本软件自己。
+   2.0.2：注册表、启动项、服务、驱动、组策略、关联项、计划任务、
+   映像劫持等所有防护模块，在判定“这是不是外部篡改”之前先过一遍
+   这个函数——本软件自己写的东西（安装目录、缓存目录、自己注册的
+   服务与计划任务、自己的程序名）一律不算篡改，从根上避免“自己拦自己”。 */
+BOOL bd_is_self_ref(const wchar_t* text)
+{
+    if (!text || !text[0]) return FALSE;
+
+    wchar_t dir[MAX_PATH];
+    dir[0] = 0;
+    bd_get_app_dir(dir, MAX_PATH);
+    if (dir[0] && wcs_contains_ci(text, dir)) return TRUE;
+
+    if (g_bdCacheDir[0] && wcs_contains_ci(text, g_bdCacheDir)) return TRUE;
+    if (wcs_contains_ci(text, BD_CACHE_DEFAULT)) return TRUE;
+
+    static const wchar_t* names[] = {
+        L"bdprotect.exe",      /* 主程序 */
+        L"bdmain.exe",         /* 界面进程 */
+        L"uninstall.exe",      /* 卸载程序 */
+        L"bdprotectkernel",    /* 内核驱动服务名 */
+        L"bdprotectguard",     /* 守护任务名 */
+    };
+    for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++)
+        if (wcs_contains_ci(text, names[i])) return TRUE;
+
+    return FALSE;
+}
+
+/* ============ “自己正在忙”标记 ============ */
+
+static volatile LONG g_self_busy_count = 0;
+
+void bd_self_busy(BOOL on)
+{
+    if (on) InterlockedIncrement(&g_self_busy_count);
+    else {
+        LONG v = InterlockedDecrement(&g_self_busy_count);
+        if (v < 0) InterlockedExchange(&g_self_busy_count, 0);   /* 计数不能飘到负数 */
+    }
+}
+
+BOOL bd_is_self_busy(void)
+{
+    return g_self_busy_count > 0;
+}
+
 /* ============ 拦截记录 ============ */
 
 static CRITICAL_SECTION g_rec_cs;
@@ -473,4 +532,231 @@ BOOL bd_cloud_is_unlocked(void)
 BOOL bd_cloud_expired(void)
 {
     return !bd_cloud_is_unlocked() && bd_cloud_get_minutes() <= 0;
+}
+
+/* ============ 进程挂起/恢复/结束 ============ */
+
+static void for_each_thread(DWORD pid, BOOL suspend)
+{
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (hSnap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te; te.dwSize = sizeof(te);
+    if (Thread32First(hSnap, &te)) {
+        do {
+            if (te.th32OwnerProcessID == pid) {
+                HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+                if (hThread) {
+                    if (suspend) SuspendThread(hThread); else ResumeThread(hThread);
+                    CloseHandle(hThread);
+                }
+            }
+        } while (Thread32Next(hSnap, &te));
+    }
+    CloseHandle(hSnap);
+}
+
+void bd_suspend_pid(DWORD pid)
+{
+    if (pid <= 4 || pid == GetCurrentProcessId()) return;
+    for_each_thread(pid, TRUE);
+}
+
+void bd_resume_pid(DWORD pid)
+{
+    if (pid <= 4 || pid == GetCurrentProcessId()) return;
+    for_each_thread(pid, FALSE);
+}
+
+BOOL bd_kill_pid(DWORD pid)
+{
+    if (pid <= 4 || pid == GetCurrentProcessId()) return FALSE;
+    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+    if (!h) return FALSE;
+    BOOL ok = TerminateProcess(h, 0);
+    CloseHandle(h);
+    return ok;
+}
+
+/* ============ 冻结“与本次告警有关”的进程（弹窗期间，只针对目标进程） ============ */
+
+#define MAX_FROZEN 64
+static DWORD g_frozen[MAX_FROZEN];
+static int g_frozenCount = 0;
+static DWORD g_freezeTarget[MAX_FROZEN];
+static int g_freezeTargetCount = 0;
+static CRITICAL_SECTION g_frzCs;
+static volatile LONG g_frzCsInit = 0;
+
+static void frz_lock_init(void)
+{
+    if (InterlockedCompareExchange(&g_frzCsInit, 1, 0) == 0)
+        InitializeCriticalSection(&g_frzCs);
+}
+
+/* 弹窗前登记本次告警的关联进程（谁触发的就登记谁），可多次调用 */
+void bd_freeze_add_target(DWORD pid)
+{
+    if (pid <= 4 || pid == GetCurrentProcessId()) return;
+    frz_lock_init();
+    EnterCriticalSection(&g_frzCs);
+    for (int i = 0; i < g_freezeTargetCount; i++) {
+        if (g_freezeTarget[i] == pid) { LeaveCriticalSection(&g_frzCs); return; }
+    }
+    if (g_freezeTargetCount < MAX_FROZEN)
+        g_freezeTarget[g_freezeTargetCount++] = pid;
+    LeaveCriticalSection(&g_frzCs);
+}
+
+/* 函数名保持兼容：只冻结已登记的关联进程，不再冻结全系统 */
+void bd_freeze_all(void)
+{
+    frz_lock_init();
+    EnterCriticalSection(&g_frzCs);
+
+    DWORD targets[MAX_FROZEN];
+    int n = g_freezeTargetCount;
+    for (int i = 0; i < n; i++) targets[i] = g_freezeTarget[i];
+    g_freezeTargetCount = 0;
+
+    int frozen = 0;
+    for (int i = 0; i < n; i++) {
+        DWORD pid = targets[i];
+        if (pid <= 4 || pid == GetCurrentProcessId()) continue;
+        BOOL dup = FALSE;
+        for (int j = 0; j < g_frozenCount; j++)
+            if (g_frozen[j] == pid) { dup = TRUE; break; }
+        if (dup) continue;
+        if (g_frozenCount >= MAX_FROZEN) break;
+        bd_suspend_pid(pid);
+        g_frozen[g_frozenCount++] = pid;
+        frozen++;
+    }
+    int total = g_frozenCount;
+    LeaveCriticalSection(&g_frzCs);
+
+    if (frozen > 0) bd_log(L"[Freeze] 仅冻结关联进程 %d 个（当前持有 %d）", frozen, total);
+}
+
+void bd_thaw_all(void)
+{
+    frz_lock_init();
+    EnterCriticalSection(&g_frzCs);
+    DWORD tmp[MAX_FROZEN];
+    int n = g_frozenCount;
+    for (int i = 0; i < n; i++) tmp[i] = g_frozen[i];
+    g_frozenCount = 0;
+    LeaveCriticalSection(&g_frzCs);
+
+    for (int i = 0; i < n; i++) bd_resume_pid(tmp[i]);
+    if (n > 0) bd_log(L"[Freeze] 已解冻 %d 个进程", n);
+}
+
+/* ============ IFEO 自身写入标记 ============ */
+
+#define MAX_IFEO_SELF 64
+static wchar_t g_ifeo_self[MAX_IFEO_SELF][128];
+static DWORD g_ifeo_self_tick[MAX_IFEO_SELF];
+static int g_ifeo_self_count = 0;
+static CRITICAL_SECTION g_ifeo_cs;
+static volatile LONG g_ifeo_cs_inited = 0;
+
+/* 自身写入的 IFEO 目标名落盘保存：内存标记只活 10 秒，
+   重启或超时后映像劫持防护会把自己写的 /blocked、网络拦截都当成外部劫持。
+   2.0.2：改成一并写进缓存目录，永久免疫。 */
+static BOOL ifeo_self_file_has(const wchar_t* baseName)
+{
+    wchar_t file[MAX_PATH];
+    wcscpy(file, bd_cache_path(L"ifeo_self.txt"));
+    FILE* f = _wfopen(file, L"r, ccs=UTF-8");
+    if (!f) return FALSE;
+    wchar_t line[256];
+    BOOL found = FALSE;
+    while (fgetws(line, 256, f)) {
+        size_t n = wcslen(line);
+        while (n > 0 && (line[n-1] == L'\r' || line[n-1] == L'\n')) line[--n] = 0;
+        if (n > 0 && _wcsicmp(line, baseName) == 0) { found = TRUE; break; }
+    }
+    fclose(f);
+    return found;
+}
+
+static void ifeo_self_file_add(const wchar_t* baseName)
+{
+    if (ifeo_self_file_has(baseName)) return;
+    wchar_t file[MAX_PATH];
+    wcscpy(file, bd_cache_path(L"ifeo_self.txt"));
+    FILE* f = _wfopen(file, L"a, ccs=UTF-8");
+    if (f) { fwprintf(f, L"%s\n", baseName); fclose(f); }
+}
+
+void bd_ifeo_self_mark(const wchar_t* baseName)
+{
+    if (!baseName || !*baseName) return;
+    if (InterlockedCompareExchange(&g_ifeo_cs_inited, 1, 0) == 0)
+        InitializeCriticalSection(&g_ifeo_cs);
+    EnterCriticalSection(&g_ifeo_cs);
+    int slot = g_ifeo_self_count < MAX_IFEO_SELF ? g_ifeo_self_count++ : 0;
+    wcsncpy(g_ifeo_self[slot], baseName, 127);
+    g_ifeo_self[slot][127] = 0;
+    g_ifeo_self_tick[slot] = GetTickCount();
+    LeaveCriticalSection(&g_ifeo_cs);
+
+    ifeo_self_file_add(baseName);
+}
+
+/* 本软件自己写入过该 exe 的 IFEO（内存 10 秒标记 + 落盘永久标记）→ 映像劫持防护跳过 */
+BOOL bd_ifeo_self_recent(const wchar_t* baseName)
+{
+    if (!baseName || !*baseName) return FALSE;
+    if (g_ifeo_cs_inited) {
+        EnterCriticalSection(&g_ifeo_cs);
+        DWORD now = GetTickCount();
+        for (int i = 0; i < g_ifeo_self_count; i++) {
+            if (_wcsicmp(g_ifeo_self[i], baseName) == 0 &&
+                now - g_ifeo_self_tick[i] < 10000) {
+                LeaveCriticalSection(&g_ifeo_cs);
+                return TRUE;
+            }
+        }
+        LeaveCriticalSection(&g_ifeo_cs);
+    }
+    return ifeo_self_file_has(baseName);
+}
+
+/* ============ 设置/解除 IFEO 拦截（劫持到本程序 /blocked） ============ */
+
+void bd_set_ifeo_block(const wchar_t* exePath, BOOL block)
+{
+    const wchar_t* base = wcsrchr(exePath, L'\\');
+    base = base ? base + 1 : exePath;
+    if (!base || !*base) return;
+
+    wchar_t regPath[512];
+    swprintf(regPath, 512,
+             L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\%s",
+             base);
+
+    HKEY hKey;
+    if (block) {
+        wchar_t appExe[MAX_PATH];
+        bd_get_app_file(L"BDProtect.exe", appExe, MAX_PATH);
+        wchar_t dbg[MAX_PATH + 32];
+        swprintf(dbg, MAX_PATH + 32, L"\"%s\" /blocked", appExe);
+        bd_ifeo_self_mark(base);
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, regPath, 0, NULL, 0,
+                            KEY_WRITE | KEY_WOW64_64KEY, NULL, &hKey, NULL) == ERROR_SUCCESS) {
+            RegSetValueExW(hKey, L"Debugger", 0, REG_SZ, (const BYTE*)dbg,
+                           (DWORD)((wcslen(dbg) + 1) * sizeof(wchar_t)));
+            RegCloseKey(hKey);
+            bd_log(L"[IFEO] 已拦截: %s", base);
+        }
+    } else {
+        bd_ifeo_self_mark(base);
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, regPath, 0,
+                          KEY_SET_VALUE | KEY_WOW64_64KEY, &hKey) == ERROR_SUCCESS) {
+            RegDeleteValueW(hKey, L"Debugger");
+            RegCloseKey(hKey);
+            bd_log(L"[IFEO] 已解除拦截: %s", base);
+        }
+    }
 }

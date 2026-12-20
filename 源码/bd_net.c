@@ -50,7 +50,8 @@ static void image_hijack(const wchar_t* path) {
     
     HKEY hKey;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, regPath, 0, NULL, 0, KEY_WRITE | KEY_WOW64_64KEY, NULL, &hKey, NULL) == ERROR_SUCCESS) {
-        const wchar_t* dummy = L"svchost.exe"; 
+        const wchar_t* dummy = L"svchost.exe";
+        bd_ifeo_self_mark(exeName);
         RegSetValueExW(hKey, L"Debugger", 0, REG_SZ, (const BYTE*)dummy, (wcslen(dummy)+1)*sizeof(wchar_t));
         RegCloseKey(hKey);
         bd_log(L"[Net] 已执行映像劫持: %s", exeName);
@@ -104,7 +105,11 @@ static DWORD WINAPI net_thread(LPVOID p) {
                                     if(!a) {
                                         for(int j=0; j<512; j++) if(alerted[j]==0) { alerted[j]=row.dwOwningPid; break; }
 
-                                        int r = bd_show_popup(L"网络防护拦截", path, 3, 0);
+                                        /* 只冻结这一个相关进程，防止其在用户决定前继续联网；20 秒超时默认同意联网 */
+                                        bd_freeze_add_target(row.dwOwningPid);
+                                        bd_freeze_all();
+                                        int r = bd_show_popup(L"网络防护拦截", path, 3, 20);
+                                        bd_thaw_all();
                                         /* 启动静默期内不记录、不放行、也不拦截；
                                            撤销已登记状态，静默期结束后该进程会再次提示 */
                                         if (r == BD_POPUP_SUPPRESSED) {

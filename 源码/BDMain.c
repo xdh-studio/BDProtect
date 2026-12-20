@@ -8,6 +8,7 @@
 #include <iphlpapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <aclapi.h>
 #include <sddl.h>
 #include <tlhelp32.h>
@@ -90,7 +91,7 @@ static DWORD WINAPI StopFlagWatchThread(LPVOID p)
 #define CARD_TOP        (SETTINGS_Y + 26)
 #define CARD_H          40
 #define CARD_GAP        10
-#define CARD_ROWS       3
+#define CARD_ROWS       9
 #define RECORDS_Y       (CARD_TOP + CARD_ROWS * (CARD_H + CARD_GAP) + 16)
 #define RECORD_TOP      (RECORDS_Y + 26)
 #define RECORD_ROWS     4
@@ -99,7 +100,11 @@ static DWORD WINAPI StopFlagWatchThread(LPVOID p)
 #define TOOL_TOP        (TOOLS_Y + 26)
 
 #define WIN_W           820
-#define WIN_H           800
+#define WIN_H           1080
+
+#define SETTING_COUNT   17
+/* 云端病毒库比对永远排在最后一项 */
+#define CLOUD_IDX       (SETTING_COUNT - 1)
 
 #define CLR_HEADER_BG   RGB( 26,  32,  46)
 #define CLR_HEADER_LINE RGB( 56, 132, 220)
@@ -158,7 +163,14 @@ static PDH_HCOUNTER g_cpuCounter = NULL, g_diskTime = NULL;
 /* ========== 业务状态 ========== */
 static BOOL g_ProtectFile = TRUE, g_ProtectReg = TRUE, g_ProtectMbr = TRUE, g_ProtectNet = TRUE;
 static BOOL g_ProtectInject = TRUE, g_ProtectCloud = FALSE;
+/* 1.0.6 新增防护开关 */
+static BOOL g_ProtectStartup = TRUE, g_ProtectAssoc = TRUE, g_ProtectDrv = TRUE;
+static BOOL g_ProtectPolicy = TRUE, g_ProtectIfeo = TRUE, g_ProtectPart = TRUE;
+static BOOL g_ProtectRansom = TRUE, g_ProtectRes = TRUE, g_ProtectBehavior = TRUE;
+static BOOL g_ProtectKernel = TRUE;
+static BOOL g_ProtectShutdown = TRUE;   /* 2.0.1 关机阻止 */
 static int g_ScrollY = 0;
+static int g_PageScroll = 0;   /* 整页滚动（窗口装不下时滚动查看实时防护设置） */
 static int g_HoverTool = -1;
 static int g_HoverSetting = -1;
 static int g_HoverRecord = -1;
@@ -326,6 +338,17 @@ static void LoadConfig(void) {
     g_ProtectNet    = GetPrivateProfileIntW(L"Config", L"Net",    1, BD_CONFIG_FILE);
     g_ProtectInject = GetPrivateProfileIntW(L"Config", L"Inject", 1, BD_CONFIG_FILE);
     g_ProtectCloud  = GetPrivateProfileIntW(L"Config", L"Cloud",  0, BD_CONFIG_FILE);
+    g_ProtectStartup  = GetPrivateProfileIntW(L"Config", L"Startup",  1, BD_CONFIG_FILE);
+    g_ProtectAssoc    = GetPrivateProfileIntW(L"Config", L"Assoc",    1, BD_CONFIG_FILE);
+    g_ProtectDrv      = GetPrivateProfileIntW(L"Config", L"DrvLoad",  1, BD_CONFIG_FILE);
+    g_ProtectPolicy   = GetPrivateProfileIntW(L"Config", L"Policy",   1, BD_CONFIG_FILE);
+    g_ProtectIfeo     = GetPrivateProfileIntW(L"Config", L"Ifeo",     1, BD_CONFIG_FILE);
+    g_ProtectPart     = GetPrivateProfileIntW(L"Config", L"Part",     1, BD_CONFIG_FILE);
+    g_ProtectRansom   = GetPrivateProfileIntW(L"Config", L"Ransom",   1, BD_CONFIG_FILE);
+    g_ProtectRes      = GetPrivateProfileIntW(L"Config", L"ResUse",   1, BD_CONFIG_FILE);
+    g_ProtectBehavior = GetPrivateProfileIntW(L"Config", L"Behavior", 1, BD_CONFIG_FILE);
+    g_ProtectKernel   = GetPrivateProfileIntW(L"Config", L"Kernel",   1, BD_CONFIG_FILE);
+    g_ProtectShutdown = GetPrivateProfileIntW(L"Config", L"Shutdown", 1, BD_CONFIG_FILE);
 }
 
 static void SaveConfig(void) {
@@ -335,6 +358,17 @@ static void SaveConfig(void) {
     WritePrivateProfileStringW(L"Config", L"Net",    g_ProtectNet    ? L"1" : L"0", BD_CONFIG_FILE);
     WritePrivateProfileStringW(L"Config", L"Inject", g_ProtectInject ? L"1" : L"0", BD_CONFIG_FILE);
     WritePrivateProfileStringW(L"Config", L"Cloud",  g_ProtectCloud  ? L"1" : L"0", BD_CONFIG_FILE);
+    WritePrivateProfileStringW(L"Config", L"Startup",  g_ProtectStartup  ? L"1" : L"0", BD_CONFIG_FILE);
+    WritePrivateProfileStringW(L"Config", L"Assoc",    g_ProtectAssoc    ? L"1" : L"0", BD_CONFIG_FILE);
+    WritePrivateProfileStringW(L"Config", L"DrvLoad",  g_ProtectDrv      ? L"1" : L"0", BD_CONFIG_FILE);
+    WritePrivateProfileStringW(L"Config", L"Policy",   g_ProtectPolicy   ? L"1" : L"0", BD_CONFIG_FILE);
+    WritePrivateProfileStringW(L"Config", L"Ifeo",     g_ProtectIfeo     ? L"1" : L"0", BD_CONFIG_FILE);
+    WritePrivateProfileStringW(L"Config", L"Part",     g_ProtectPart     ? L"1" : L"0", BD_CONFIG_FILE);
+    WritePrivateProfileStringW(L"Config", L"Ransom",   g_ProtectRansom   ? L"1" : L"0", BD_CONFIG_FILE);
+    WritePrivateProfileStringW(L"Config", L"ResUse",   g_ProtectRes      ? L"1" : L"0", BD_CONFIG_FILE);
+    WritePrivateProfileStringW(L"Config", L"Behavior", g_ProtectBehavior ? L"1" : L"0", BD_CONFIG_FILE);
+    WritePrivateProfileStringW(L"Config", L"Kernel",   g_ProtectKernel   ? L"1" : L"0", BD_CONFIG_FILE);
+    WritePrivateProfileStringW(L"Config", L"Shutdown", g_ProtectShutdown ? L"1" : L"0", BD_CONFIG_FILE);
 }
 
 /* ========== 云端试用状态 ========== */
@@ -1254,23 +1288,90 @@ static void DrawUI(HDC hdc, int W, int H) {
     FillRectC(hdc, 0, 0, W, H, CLR_BODY_BG);
     DrawHeader(hdc, W);
 
+    /* ---- 整页滚动：窗口高度装不下 8 行防护卡片时，滚轮/滚动条往下看 ---- */
+    int contentH = TOOL_TOP + g_ToolCount * 60 + 20;
+    int pageH = H - HEADER_H;
+    if (pageH < 80) pageH = 80;
+    int maxPageScroll = contentH - pageH;
+    if (maxPageScroll < 0) maxPageScroll = 0;
+    if (g_PageScroll > maxPageScroll) g_PageScroll = maxPageScroll;
+    if (g_PageScroll < 0) g_PageScroll = 0;
+
+    SCROLLINFO psi = { sizeof(psi) };
+    psi.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    psi.nMin = 0;
+    psi.nMax = contentH;
+    psi.nPage = pageH;
+    psi.nPos = g_PageScroll;
+    SetScrollInfo(g_hMainWnd, SB_VERT, &psi, TRUE);
+
+    int pageDC = SaveDC(hdc);
+    IntersectClipRect(hdc, 0, HEADER_H, W, H);      /* 表头固定，不参与滚动 */
+    SetViewportOrgEx(hdc, 0, -g_PageScroll, NULL);
+
     int y = SETTINGS_Y;
     DrawStrL(hdc, 20, y, L"实时防护设置", CLR_CARD_TEXT, g_fontBold);
 
     BOOL dbReady = g_hasWildlist;
-    BOOL states[6] = { g_ProtectFile, g_ProtectReg, g_ProtectMbr, g_ProtectNet, g_ProtectInject,
-                       g_ProtectCloud && dbReady };
-    const wchar_t* names[6] = { L"文件防修改", L"注册表防篡改", L"MBR防篡改",
-                                L"网络防护", L"进程注入防护", L"比对云端病毒库" };
-    const wchar_t* tips[6] = {
-        L"监控文件被批量修改或删除",
-        L"保护开机启动项等关键注册表",
-        L"防止主引导记录被恶意改写",
-        L"拦截程序擅自建立网络连接",
-        L"阻止未知线程注入系统进程",
-        NULL
+    BOOL states[SETTING_COUNT] = {
+        g_ProtectFile,      /* 0  */
+        g_ProtectReg,       /* 1  */
+        g_ProtectMbr,       /* 2  */
+        g_ProtectPart,      /* 3  */
+        g_ProtectStartup,   /* 4  */
+        g_ProtectAssoc,     /* 5  */
+        g_ProtectDrv,       /* 6  */
+        g_ProtectPolicy,    /* 7  */
+        g_ProtectIfeo,      /* 8  */
+        g_ProtectNet,       /* 9  */
+        g_ProtectInject,    /* 10 */
+        g_ProtectBehavior,  /* 11 */
+        g_ProtectKernel,    /* 12 */
+        g_ProtectRes,       /* 13 */
+        g_ProtectRansom,    /* 14 */
+        g_ProtectShutdown,  /* 15 */
+        g_ProtectCloud && dbReady   /* 16 云端病毒库比对，固定最后 */
     };
-    for (int i = 0; i < 6; i++) {
+    const wchar_t* names[SETTING_COUNT] = {
+        L"文件防修改",
+        L"注册表防篡改",
+        L"MBR防篡改",
+        L"硬盘分区防护",
+        L"启动项防护",
+        L"关联项防护",
+        L"驱动加载防护",
+        L"组策略防护",
+        L"映像劫持防护",
+        L"网络防护",
+        L"进程注入防护",
+        L"程序行为预判",
+        L"程序读写限制",
+        L"资源占用防护",
+        L"勒索阻止",
+        L"关机阻止",
+        L"比对云端病毒库"
+    };
+    /* 副标题统一写成“可预防的事件”，不讲技术实现 */
+    const wchar_t* tips[SETTING_COUNT] = {
+        L"预防：病毒批量加密、篡改或删除你的文件",
+        L"预防：病毒改写系统设置与关键注册表项",
+        L"预防：引导区病毒改写主引导记录导致无法开机",
+        L"预防：恶意程序删除或格式化硬盘分区",
+        L"预防：病毒偷偷添加开机自启项、服务与计划任务",
+        L"预防：病毒劫持文件关联，让文档变成病毒启动器",
+        L"预防：病毒加载恶意驱动夺取系统最高权限",
+        L"预防：病毒修改组策略关闭你的安全设置",
+        L"预防：病毒用映像劫持把正常程序换成自身",
+        L"预防：木马偷偷联网外发数据、接受远程控制",
+        L"预防：病毒把自身代码注入系统进程隐藏行踪",
+        L"预防：陌生程序未经允许运行并调用高危功能",
+        L"预防：程序擅自改写桌面、文档、下载里的文件",
+        L"预防：挖矿木马长时间占满 CPU、显卡与硬盘",
+        L"预防：勒索病毒破坏文件并强制重启电脑",
+        L"预防：程序未经允许强制关机或重启电脑",
+        NULL    /* 云端病毒库：动态文案 */
+    };
+    for (int i = 0; i < SETTING_COUNT; i++) {
         int cx, cy, boxW, boxH;
         SettingCardRect(i, W, &cx, &cy, &boxW, &boxH);
 
@@ -1282,11 +1383,11 @@ static void DrawUI(HDC hdc, int W, int H) {
         RoundRect(hdc, cx, cy, cx + boxW, cy + boxH, 6, 6);
         SelectObject(hdc, op); SelectObject(hdc, ob); DeleteObject(p);
 
-        BOOL disabled = (i == 5 && !dbReady);
+        BOOL disabled = (i == CLOUD_IDX && !dbReady);
         DrawStrL(hdc, cx + 15, cy + 5, names[i],
                  disabled ? RGB(160, 168, 182) : CLR_CARD_TEXT, g_fontBody);
 
-        if (i == 5) {
+        if (i == CLOUD_IDX) {
             wchar_t sub[96];
             if (!dbReady) {
                 swprintf(sub, 96, L"尚未下载病毒库，点击右侧下载");
@@ -1345,7 +1446,10 @@ static void DrawUI(HDC hdc, int W, int H) {
         DrawStrEllipsis(hdc, 232, ry + 4, W - 232 - 160, RECORD_ROW_H - 8, r->target, RGB(90, 100, 118), g_fontSmall);
         COLORREF cc = RGB(56, 132, 220);
         if (wcscmp(r->choice, L"急停") == 0 || wcscmp(r->choice, L"恢复并急停") == 0 ||
-            wcscmp(r->choice, L"拦截运行") == 0 || wcscmp(r->choice, L"已拦截") == 0)
+            wcscmp(r->choice, L"拦截运行") == 0 || wcscmp(r->choice, L"已拦截") == 0 ||
+            wcscmp(r->choice, L"已撤销") == 0 || wcscmp(r->choice, L"撤销") == 0 ||
+            wcscmp(r->choice, L"已阻止运行") == 0 || wcscmp(r->choice, L"不运行") == 0 ||
+            wcscmp(r->choice, L"探针被破坏") == 0 || wcscmp(r->choice, L"已拒绝") == 0)
             cc = RGB(220, 80, 80);
         DrawStrR(hdc, W - 34, ry + 5, r->choice, cc, g_fontSmall);
     }
@@ -1354,30 +1458,16 @@ static void DrawUI(HDC hdc, int W, int H) {
     DrawStrL(hdc, 20, TOOLS_Y, L"实用工具箱", CLR_CARD_TEXT, g_fontBold);
     DrawStrR(hdc, W - 20, TOOLS_Y + 1, L"双击运行 · 云端获取", RGB(150, 158, 172), g_fontSmall);
 
-    int toolsHeight = H - TOOL_TOP;
-    int contentH = g_ToolCount * 60;
-    int maxScroll = contentH - toolsHeight + 20;
-    if (maxScroll < 0) maxScroll = 0;
-    if (g_ScrollY > maxScroll) g_ScrollY = maxScroll;
-    if (g_ScrollY < 0) g_ScrollY = 0;
-
-    SCROLLINFO si = { sizeof(si) };
-    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
-    si.nMin = 0; si.nMax = contentH + 20; si.nPage = toolsHeight; si.nPos = g_ScrollY;
-    SetScrollInfo(g_hMainWnd, SB_VERT, &si, TRUE);
+    /* 工具箱不再单独滚动，跟着整页一起滚（避免两套滚动条打架） */
+    g_ScrollY = 0;
 
     if (g_ToolCount == 0) {
         const wchar_t* tip = g_bToolsReady ? L"暂无可用工具" : L"正在从云端获取工具列表...";
         DrawStrL(hdc, 22, TOOL_TOP + 6, tip, RGB(150, 158, 172), g_fontSmall);
     }
 
-    /* 工具箱内容必须裁剪在 TOOL_TOP 以下，否则向上滚动时会盖住“实用工具箱”标题 */
-    int savedDC = SaveDC(hdc);
-    IntersectClipRect(hdc, 0, TOOL_TOP - 2, W, H);
-
     for (int i = 0; i < g_ToolCount; i++) {
-        int btnY = TOOL_TOP + i * 60 - g_ScrollY;
-        if (btnY + 50 < TOOL_TOP || btnY > H) continue;
+        int btnY = TOOL_TOP + i * 60;
 
         COLORREF bg = (g_HoverTool == i) ? CLR_TOOL_HOVER : CLR_TOOL_BG;
         FillRoundC(hdc, 20, btnY, W - 40, 50, 6, bg);
@@ -1398,7 +1488,7 @@ static void DrawUI(HDC hdc, int W, int H) {
         DrawStrL(hdc, bx + 11, by + 5, action, ac, g_fontBody);
     }
 
-    RestoreDC(hdc, savedDC);
+    RestoreDC(hdc, pageDC);   /* 结束整页滚动区域，后面的悬浮提示用真实屏幕坐标 */
 
     /* 工具描述悬浮提示 */
     if (g_HoverTool >= 0 && g_HoverTool < g_ToolCount) {
@@ -1668,6 +1758,67 @@ static BOOL RegRestoreSnapshotForTarget(const wchar_t* target)
     return ok;
 }
 
+/* ---------- 1.0.6 编码目标撤销（与 bd_guard.c 的记录格式一致） ----------
+   REG|HKLM|subkey|value    删除该值
+   REGDEF|HKLM|subkey|old   恢复键默认值
+   REGKEY|HKLM|subkey       递归删除整个键
+   FILE|path                删除该文件 */
+static HKEY RootFromName(const wchar_t* name, const wchar_t** rest)
+{
+    if (wcsncmp(name, L"HKLM|", 5) == 0) { *rest = name + 5; return HKEY_LOCAL_MACHINE; }
+    if (wcsncmp(name, L"HKCU|", 5) == 0) { *rest = name + 5; return HKEY_CURRENT_USER; }
+    return NULL;
+}
+
+static BOOL GuardRevokeTarget(const wchar_t* target)
+{
+    if (wcsncmp(target, L"FILE|", 5) == 0) {
+        SetFileAttributesW(target + 5, FILE_ATTRIBUTE_NORMAL);
+        return DeleteFileW(target + 5) ? TRUE : FALSE;
+    }
+    if (wcsncmp(target, L"REG|", 4) == 0) {
+        const wchar_t* rest = NULL;
+        HKEY root = RootFromName(target + 4, &rest);
+        if (!root) return FALSE;
+        /* rest = subkey|value */
+        wchar_t buf[768];
+        wcsncpy(buf, rest, 767); buf[767] = 0;
+        wchar_t* bar = wcsrchr(buf, L'|');
+        if (!bar) return FALSE;
+        *bar = 0;
+        HKEY hKey;
+        if (RegOpenKeyExW(root, buf, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &hKey) != ERROR_SUCCESS)
+            return FALSE;
+        LONG r = RegDeleteValueW(hKey, bar + 1);
+        RegCloseKey(hKey);
+        return r == ERROR_SUCCESS;
+    }
+    if (wcsncmp(target, L"REGDEF|", 7) == 0) {
+        const wchar_t* rest = NULL;
+        HKEY root = RootFromName(target + 7, &rest);
+        if (!root) return FALSE;
+        wchar_t buf[768];
+        wcsncpy(buf, rest, 767); buf[767] = 0;
+        wchar_t* bar = wcsrchr(buf, L'|');
+        if (!bar) return FALSE;
+        *bar = 0;
+        HKEY hKey;
+        if (RegOpenKeyExW(root, buf, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &hKey) != ERROR_SUCCESS)
+            return FALSE;
+        LONG r = RegSetValueExW(hKey, NULL, 0, REG_SZ, (const BYTE*)(bar + 1),
+                                (DWORD)((wcslen(bar + 1) + 1) * sizeof(wchar_t)));
+        RegCloseKey(hKey);
+        return r == ERROR_SUCCESS;
+    }
+    if (wcsncmp(target, L"REGKEY|", 7) == 0) {
+        const wchar_t* rest = NULL;
+        HKEY root = RootFromName(target + 7, &rest);
+        if (!root) return FALSE;
+        return SHDeleteKeyW(root, rest) == ERROR_SUCCESS;
+    }
+    return FALSE;
+}
+
 static void ApplyRecordChoice(HWND hwnd, Record* r, const wchar_t* choice)
 {
     if (wcscmp(r->type, L"文件防护") == 0) {
@@ -1725,6 +1876,38 @@ static void ApplyRecordChoice(HWND hwnd, Record* r, const wchar_t* choice)
         }
     } else if (wcscmp(r->type, L"进程注入防护") == 0) {
         /* 线程已被终止，只能更新记录，无法事后放行 */
+    } else if (wcscmp(r->type, L"启动项防护") == 0 || wcscmp(r->type, L"关联项防护") == 0 ||
+               wcscmp(r->type, L"驱动加载防护") == 0 || wcscmp(r->type, L"组策略防护") == 0 ||
+               wcscmp(r->type, L"映像劫持防护") == 0) {
+        if (wcscmp(choice, L"撤销") == 0) {
+            BOOL ok = GuardRevokeTarget(r->target);
+            MessageBoxW(hwnd, ok ? L"已撤销该修改。" : L"撤销失败（目标可能已不存在或编码无法识别）。",
+                        L"撤销结果", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+        } else {
+            /* 允许：仅更新记录。若此前已被撤销，需要程序重新执行该操作 */
+            if (wcscmp(r->choice, L"已撤销") == 0)
+                MessageBoxW(hwnd, L"该修改此前已被撤销，改为允许后需要相关程序重新执行该操作。",
+                            L"提示", MB_OK | MB_ICONINFORMATION);
+        }
+    } else if (wcscmp(r->type, L"勒索阻止") == 0) {
+        if (wcscmp(choice, L"回滚") == 0) {
+            BOOL ok = RollbackFileFromBackup(r->target);
+            MessageBoxW(hwnd, ok ? L"已按备份恢复该文件。" : L"没有找到该文件的备份，无法回滚。",
+                        L"回滚结果", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+        } else if (wcscmp(choice, L"急停") == 0) {
+            if (MessageBoxW(hwnd, L"立即触发系统蓝屏（急停）吗？\n未保存的工作将会丢失。",
+                            L"急停确认", MB_YESNO | MB_ICONWARNING) == IDYES)
+                TriggerBsodNow();
+        }
+    } else if (wcscmp(r->type, L"资源占用防护") == 0 || wcscmp(r->type, L"行为预判") == 0) {
+        if (wcscmp(choice, L"阻止运行") == 0) {
+            SetIfeoBlock(r->target, TRUE);
+            MessageBoxW(hwnd, L"已禁止该程序再次启动。", L"阻止运行", MB_OK | MB_ICONINFORMATION);
+        } else if (wcscmp(choice, L"继续运行") == 0) {
+            SetIfeoBlock(r->target, FALSE);
+        }
+    } else if (wcscmp(r->type, L"读写限制") == 0) {
+        /* 规则保存在后台进程的规则文件中，此处仅更新记录 */
     } else {
         /* 云端病毒库 */
         if (wcscmp(choice, L"拦截运行") == 0) SetIfeoBlock(r->target, TRUE);
@@ -1799,12 +1982,22 @@ static int RecordOptionsFor(Record* r, const wchar_t* opts[], int max)
     if (wcscmp(r->type, L"文件防护") == 0 || wcscmp(r->type, L"注册表防护") == 0) {
         if (max < 3) return 0;
         opts[0] = L"同意"; opts[1] = L"回滚"; opts[2] = L"急停"; return 3;
-    } else if (wcscmp(r->type, L"MBR防护") == 0) {
+    } else if (wcscmp(r->type, L"MBR防护") == 0 || wcscmp(r->type, L"分区防护") == 0) {
         opts[0] = L"同意"; opts[1] = L"恢复并急停"; return 2;
     } else if (wcscmp(r->type, L"网络防护") == 0) {
         opts[0] = L"同意联网"; opts[1] = L"禁止联网"; opts[2] = L"禁用程序"; return 3;
     } else if (wcscmp(r->type, L"进程注入防护") == 0) {
         opts[0] = L"已拦截"; opts[1] = L"放行"; return 2;
+    } else if (wcscmp(r->type, L"启动项防护") == 0 || wcscmp(r->type, L"关联项防护") == 0 ||
+               wcscmp(r->type, L"驱动加载防护") == 0 || wcscmp(r->type, L"组策略防护") == 0 ||
+               wcscmp(r->type, L"映像劫持防护") == 0) {
+        opts[0] = L"允许"; opts[1] = L"撤销"; return 2;
+    } else if (wcscmp(r->type, L"勒索阻止") == 0) {
+        opts[0] = L"回滚"; opts[1] = L"急停"; return 2;
+    } else if (wcscmp(r->type, L"资源占用防护") == 0 || wcscmp(r->type, L"行为预判") == 0) {
+        opts[0] = L"继续运行"; opts[1] = L"阻止运行"; return 2;
+    } else if (wcscmp(r->type, L"读写限制") == 0) {
+        opts[0] = L"允许"; opts[1] = L"不允许"; opts[2] = L"永久允许"; return 3;
     } else {
         opts[0] = L"拦截运行"; opts[1] = L"同意运行"; return 2;
     }
@@ -2142,32 +2335,33 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
 
         case WM_MOUSEMOVE: {
             int mx = GET_X_LPARAM(l); int my = GET_Y_LPARAM(l);
+            int mys = my + g_PageScroll;   /* 换算到内容坐标（加上整页滚动量） */
             RECT rc; GetClientRect(hwnd, &rc);
             int oldTool = g_HoverTool, oldSet = g_HoverSetting, oldRec = g_HoverRecord;
             g_HoverTool = -1; g_HoverSetting = -1; g_HoverRecord = -1;
 
-            if (my >= CARD_TOP && my < CARD_TOP + CARD_ROWS * (CARD_H + CARD_GAP)) {
-                for (int i = 0; i < 6; i++) {
+            if (mys >= CARD_TOP && mys < CARD_TOP + CARD_ROWS * (CARD_H + CARD_GAP)) {
+                for (int i = 0; i < SETTING_COUNT; i++) {
                     int cx, cy, boxW, boxH;
                     SettingCardRect(i, rc.right, &cx, &cy, &boxW, &boxH);
-                    if (mx >= cx && mx <= cx + boxW && my >= cy && my <= cy + boxH) { g_HoverSetting = i; break; }
+                    if (mx >= cx && mx <= cx + boxW && mys >= cy && mys <= cy + boxH) { g_HoverSetting = i; break; }
                 }
             }
 
-            if (g_HoverSetting == -1 && my >= RECORD_TOP && my < RECORD_TOP + RECORD_ROWS * RECORD_ROW_H) {
+            if (g_HoverSetting == -1 && mys >= RECORD_TOP && mys < RECORD_TOP + RECORD_ROWS * RECORD_ROW_H) {
                 int shown = RecordDisplayCount();
                 for (int i = 0; i < shown; i++) {
                     int ry = RECORD_TOP + i * RECORD_ROW_H;
-                    if (mx >= 20 && mx <= rc.right - 20 && my >= ry && my <= ry + RECORD_ROW_H - 3) {
+                    if (mx >= 20 && mx <= rc.right - 20 && mys >= ry && mys <= ry + RECORD_ROW_H - 3) {
                         g_HoverRecord = i; break;
                     }
                 }
             }
 
-            if (g_HoverSetting == -1 && g_HoverRecord == -1 && my >= TOOL_TOP) {
+            if (g_HoverSetting == -1 && g_HoverRecord == -1 && mys >= TOOL_TOP) {
                 for (int i = 0; i < g_ToolCount; i++) {
-                    int btnY = TOOL_TOP + i * 60 - g_ScrollY;
-                    if (mx >= 20 && mx <= rc.right - 20 && my >= btnY && my <= btnY + 50) {
+                    int btnY = TOOL_TOP + i * 60;
+                    if (mx >= 20 && mx <= rc.right - 20 && mys >= btnY && mys <= btnY + 50) {
                         g_HoverTool = i; break;
                     }
                 }
@@ -2191,9 +2385,10 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         case WM_LBUTTONDOWN: {
             RECT wrc; GetClientRect(hwnd, &wrc);
             int mx0 = GET_X_LPARAM(l), my0 = GET_Y_LPARAM(l);
+            int my0s = my0 + g_PageScroll;
 
             /* 拦截记录右上角“查看更多” */
-            if (my0 >= RECORDS_Y && my0 <= RECORDS_Y + 20 && mx0 >= wrc.right - 100) {
+            if (my0s >= RECORDS_Y && my0s <= RECORDS_Y + 20 && mx0 >= wrc.right - 100) {
                 ShowRecordsDialog(hwnd);
                 return 0;
             }
@@ -2204,8 +2399,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
                 return 0;
             }
 
-            if (g_HoverSetting >= 0 && g_HoverSetting < 6) {
-                if (g_HoverSetting == 5) {
+            if (g_HoverSetting >= 0 && g_HoverSetting < SETTING_COUNT) {
+                if (g_HoverSetting == CLOUD_IDX) {
                     if (!g_hasWildlist) {
                         if (!g_dbDownloading) {
                             g_dbDownloading = TRUE;
@@ -2222,8 +2417,19 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
                 } else if (g_HoverSetting == 0) g_ProtectFile = !g_ProtectFile;
                 else if (g_HoverSetting == 1) g_ProtectReg = !g_ProtectReg;
                 else if (g_HoverSetting == 2) g_ProtectMbr = !g_ProtectMbr;
-                else if (g_HoverSetting == 3) g_ProtectNet = !g_ProtectNet;
-                else if (g_HoverSetting == 4) g_ProtectInject = !g_ProtectInject;
+                else if (g_HoverSetting == 3) g_ProtectPart = !g_ProtectPart;
+                else if (g_HoverSetting == 4) g_ProtectStartup = !g_ProtectStartup;
+                else if (g_HoverSetting == 5) g_ProtectAssoc = !g_ProtectAssoc;
+                else if (g_HoverSetting == 6) g_ProtectDrv = !g_ProtectDrv;
+                else if (g_HoverSetting == 7) g_ProtectPolicy = !g_ProtectPolicy;
+                else if (g_HoverSetting == 8) g_ProtectIfeo = !g_ProtectIfeo;
+                else if (g_HoverSetting == 9) g_ProtectNet = !g_ProtectNet;
+                else if (g_HoverSetting == 10) g_ProtectInject = !g_ProtectInject;
+                else if (g_HoverSetting == 11) g_ProtectBehavior = !g_ProtectBehavior;
+                else if (g_HoverSetting == 12) g_ProtectKernel = !g_ProtectKernel;
+                else if (g_HoverSetting == 13) g_ProtectRes = !g_ProtectRes;
+                else if (g_HoverSetting == 14) g_ProtectRansom = !g_ProtectRansom;
+                else if (g_HoverSetting == 15) g_ProtectShutdown = !g_ProtectShutdown;
                 SaveConfig();
                 InvalidateRect(hwnd, NULL, FALSE);
             } else if (g_HoverRecord >= 0) {
@@ -2255,15 +2461,16 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
                 case SB_PAGEDOWN: si.nPos += si.nPage; break;
             }
             RECT rc; GetClientRect(hwnd, &rc);
-            int toolsHeight = rc.bottom - TOOL_TOP;
-            int contentH = g_ToolCount * 60;
-            int maxScroll = contentH - toolsHeight + 20;
+            int pageH = rc.bottom - HEADER_H;
+            if (pageH < 80) pageH = 80;
+            int contentH = TOOL_TOP + g_ToolCount * 60 + 20;
+            int maxScroll = contentH - pageH;
             if (maxScroll < 0) maxScroll = 0;
 
             if (si.nPos < 0) si.nPos = 0;
             if (si.nPos > maxScroll) si.nPos = maxScroll;
             if (si.nPos != oldPos) {
-                g_ScrollY = si.nPos;
+                g_PageScroll = si.nPos;
                 SetScrollPos(hwnd, SB_VERT, si.nPos, TRUE);
                 InvalidateRect(hwnd, NULL, FALSE);
             }
@@ -2273,16 +2480,18 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         case WM_MOUSEWHEEL: {
             int zDelta = GET_WHEEL_DELTA_WPARAM(w);
             RECT rc; GetClientRect(hwnd, &rc);
-            int toolsHeight = rc.bottom - TOOL_TOP;
-            int contentH = g_ToolCount * 60;
-            int maxScroll = contentH - toolsHeight + 20;
+            int pageH = rc.bottom - HEADER_H;
+            if (pageH < 80) pageH = 80;
+            int contentH = TOOL_TOP + g_ToolCount * 60 + 20;
+            int maxScroll = contentH - pageH;
             if (maxScroll < 0) maxScroll = 0;
 
-            if (zDelta > 0) g_ScrollY -= 60; else g_ScrollY += 60;
-            if (g_ScrollY < 0) g_ScrollY = 0;
-            if (g_ScrollY > maxScroll) g_ScrollY = maxScroll;
+            int step = 50;   /* 一格滚一行防护卡片 */
+            if (zDelta > 0) g_PageScroll -= step; else g_PageScroll += step;
+            if (g_PageScroll < 0) g_PageScroll = 0;
+            if (g_PageScroll > maxScroll) g_PageScroll = maxScroll;
 
-            SetScrollPos(hwnd, SB_VERT, g_ScrollY, TRUE);
+            SetScrollPos(hwnd, SB_VERT, g_PageScroll, TRUE);
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
@@ -2354,13 +2563,19 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE p, LPWSTR cmdLine, int show) {
     wc.style = CS_DBLCLKS;
     RegisterClassExW(&wc);
 
+    /* 窗口高度不能超过屏幕可用高度，否则下面几行防护卡片会被挡在屏幕外 */
+    RECT wa = {0}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int workH = wa.bottom - wa.top;
+    int winH = WIN_H;
+    if (workH > 200 && winH > workH - 60) winH = workH - 60;
+    if (winH < 480) winH = 480;
+
     HWND hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, L"BDMainCls", L"XDH防护系统",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VSCROLL,
-        CW_USEDEFAULT, CW_USEDEFAULT, WIN_W, WIN_H, NULL, NULL, h, NULL);
+        CW_USEDEFAULT, CW_USEDEFAULT, WIN_W, winH, NULL, NULL, h, NULL);
 
     int screenW = GetSystemMetrics(SM_CXSCREEN);
-    int screenH = GetSystemMetrics(SM_CYSCREEN);
-    SetWindowPos(hwnd, NULL, (screenW - WIN_W)/2, (screenH - WIN_H)/2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    SetWindowPos(hwnd, NULL, (screenW - WIN_W)/2, wa.top + (workH - winH)/2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
 
     ShowWindow(hwnd, show);
     MSG msg; while (GetMessageW(&msg, NULL, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }

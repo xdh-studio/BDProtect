@@ -141,6 +141,8 @@ static BOOL should_ignore(const wchar_t* path)
     /* 本软件自己的安装目录与缓存目录（含 FileBackup 里的病毒副本）一律放行 */
     if (bd_is_own_path(path)) return TRUE;
     if (wcsstr(path, L"\\BDtemp\\") != NULL) return TRUE;
+    /* 勒索探针文件由勒索防护模块专门监控，不参与批量统计 */
+    if (bd_is_probe_path(path)) return TRUE;
 
     wchar_t lower[MAX_PATH * 2];
     wcsncpy(lower, path, MAX_PATH * 2 - 1);
@@ -321,6 +323,7 @@ static void backup_initial_files(void) {
         }
     }
     bd_log(L"[File] 初始备份完成，共 %d 个文件。", g_backupCount);
+    InterlockedExchange(&g_backupDone, 1);
 }
 
 static BOOL restore_one(const wchar_t* orig)
@@ -371,8 +374,10 @@ static DWORD WINAPI monitor_dir(LPVOID param) {
             continue;
         }
 
-        if (g_bPaused || !g_bFilePrt) {
-            /* 丢弃暂停期间的事件，同时清空统计，避免恢复后累计触发 */
+        if (g_bPaused || !g_bFilePrt || bd_is_self_busy()) {
+            /* 丢弃暂停期间的事件，同时清空统计，避免恢复后累计触发。
+               2.0.2：本软件自己批量写文件时（勒索回滚/探针补全/备份）同样丢弃，
+               否则文件防护会把自己当成勒索软件。 */
             EnterCriticalSection(&g_file_cs);
             reset_event_counters();
             g_last_event_time = 0;
@@ -491,7 +496,10 @@ static DWORD WINAPI monitor_dir(LPVOID param) {
                     }
                     wcscat(text, L"\n请选择处理方式（回滚会尽量恢复所有被改动的文件）：");
 
+                    /* 找不到具体肇事进程时冻结全部用户进程，阻止破坏继续 */
+                    bd_freeze_all();
                     int r = bd_show_popup(L"文件防护告警", text, 1, 15);
+                    bd_thaw_all();
                     if (r == BD_POPUP_SUPPRESSED) {
                         /* 启动静默期：不记录、不回滚，后续事件会重新触发 */
                         g_tracked_count = 0;

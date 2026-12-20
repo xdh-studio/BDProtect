@@ -215,6 +215,27 @@ static BOOL ReadCacheDirRegistry(wchar_t* out, int cap) {
 }
 
 // 缓存位置可能同时记录在安装目录文件、注册表里；逐个都删，避免残留
+/* 删除 1.0.6 释放的勒索探针文件（桌面 / 文档 / C 盘根目录） */
+void RemoveProbeFiles() {
+    wchar_t buf[MAX_PATH];
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, buf))) {
+        wchar_t p[MAX_PATH];
+        swprintf(p, MAX_PATH, L"%s\\test.txt", buf);
+        SetFileAttributesW(p, FILE_ATTRIBUTE_NORMAL); DeleteFileW(p);
+        swprintf(p, MAX_PATH, L"%s\\test.exe", buf);
+        SetFileAttributesW(p, FILE_ATTRIBUTE_NORMAL); DeleteFileW(p);
+    }
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, buf))) {
+        wchar_t p[MAX_PATH];
+        swprintf(p, MAX_PATH, L"%s\\test.txt", buf);
+        SetFileAttributesW(p, FILE_ATTRIBUTE_NORMAL); DeleteFileW(p);
+        swprintf(p, MAX_PATH, L"%s\\test.exe", buf);
+        SetFileAttributesW(p, FILE_ATTRIBUTE_NORMAL); DeleteFileW(p);
+    }
+    SetFileAttributesW(L"C:\\test.txt", FILE_ATTRIBUTE_NORMAL); DeleteFileW(L"C:\\test.txt");
+    SetFileAttributesW(L"C:\\test.exe", FILE_ATTRIBUTE_NORMAL); DeleteFileW(L"C:\\test.exe");
+}
+
 void CleanCacheDirectories() {
     wchar_t self[MAX_PATH] = {0}, cacheFile[MAX_PATH] = {0};
     wchar_t paths[4][MAX_PATH];
@@ -409,6 +430,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
                     WinExec("schtasks /delete /tn \"BDAppProtect\" /f", SW_HIDE);
                     // 兼容清理一下老版本可能产生的任务
                     WinExec("schtasks /delete /tn \"BDProtect_System_Guard\" /f", SW_HIDE);
+
+                    // 3b. 停止并删除 1.0.6 内核驱动服务
+                    WinExec("sc stop BDProtectKernel", SW_HIDE);
+                    WinExec("sc delete BDProtectKernel", SW_HIDE);
                     
                     // 4. 清理防火墙规则
                     CleanFirewall();
@@ -418,6 +443,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
                     
                     // 6. 清理缓存目录（记录文件 + 注册表备份 + 默认位置，全部清掉）
                     CleanCacheDirectories();
+
+                    // 6b. 删除勒索探针文件
+                    RemoveProbeFiles();
                     DeleteDirectory(BD_STATE_DIR);
                     /* 注意：C:\ProgramData\Microsoft\Windows\Caches\BDProtectData
                        里是 Restricted.txt / UserUp.txt 等标志文件，按设计

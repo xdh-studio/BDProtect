@@ -152,6 +152,49 @@ static int find_val(const REG_VAL* vals, int n, const wchar_t* name)
     return -1;
 }
 
+/* 一个值的内容是否“出自本软件自己”（数据为字符串时看命令行是否指向自己） */
+static BOOL reg_val_is_self(const REG_VAL* v)
+{
+    if (bd_is_self_ref(v->name)) return TRUE;
+    if ((v->type == REG_SZ || v->type == REG_EXPAND_SZ) && v->data && v->size >= sizeof(wchar_t)) {
+        wchar_t buf[1024];
+        DWORD copy = v->size < sizeof(buf) - sizeof(wchar_t) ? v->size : (DWORD)(sizeof(buf) - sizeof(wchar_t));
+        memcpy(buf, v->data, copy);
+        buf[copy / sizeof(wchar_t)] = 0;
+        return bd_is_self_ref(buf);
+    }
+    return FALSE;
+}
+
+static BOOL reg_val_differs(const REG_VAL* a, const REG_VAL* b)
+{
+    if (a->type != b->type || a->size != b->size) return TRUE;
+    if (a->size == 0) return FALSE;
+    if (!a->data || !b->data) return TRUE;
+    return memcmp(a->data, b->data, a->size) != 0;
+}
+
+/* 2.0.2：判断这次键的变化是不是“全是本软件自己造成的”。
+   是的话直接静默接受为新基线——不冻结进程、不弹窗、不回滚，
+   彻底解决“杀毒软件把自己写的启动项当成外部篡改”的问题。 */
+static BOOL reg_changes_are_self(const REG_VAL* base, int bn, const REG_VAL* cur, int cn)
+{
+    BOOL any = FALSE;
+
+    for (int i = 0; i < cn; i++) {
+        int j = find_val(base, bn, cur[i].name);
+        if (j >= 0 && !reg_val_differs(&base[j], &cur[i])) continue;
+        any = TRUE;
+        if (!reg_val_is_self(&cur[i])) return FALSE;    /* 新增 / 被改 → 只要不是自己就拦 */
+    }
+    for (int j = 0; j < bn; j++) {
+        if (find_val(cur, cn, base[j].name) >= 0) continue;
+        any = TRUE;
+        if (!reg_val_is_self(&base[j])) return FALSE;   /* 被删除 → 只有当删的是自己才放过 */
+    }
+    return any;
+}
+
 /* 把键恢复成快照状态：多余的值删除，快照里的值写回 */
 static void apply_snapshot(HKEY hKey, const REG_VAL* base, int n)
 {
@@ -221,9 +264,28 @@ static DWORD WINAPI reg_watch_thread(LPVOID param)
         DWORD current_checksum = vals_checksum(current, curCount);
 
         if (current_checksum != last_checksum) {
+            /* 2.0.2：全是自己造成的改动 → 静默更新基线，不冻结、不弹窗 */
+            if (reg_changes_are_self(baseline, baseCount, current, curCount)) {
+                free_vals(baseline, baseCount);
+                memset(baseline, 0, sizeof(REG_VAL) * MAX_REGVALS);
+                for (int i = 0; i < curCount; i++) {
+                    baseline[i] = current[i];
+                    current[i].data = NULL;
+                }
+                baseCount = curCount;
+                last_checksum = current_checksum;
+                save_snapshot(item->index, baseline, baseCount);
+                bd_log(L"[Reg] 自身改动，静默接受: %s", item->subkey);
+                free_vals(current, curCount);
+                free(current);
+                continue;
+            }
+
+            bd_freeze_all();   /* 弹窗期间冻结用户进程，阻止继续篡改 */
             int r = bd_show_popup(L"注册表防护告警",
                                   L"关键注册表被修改！\n请选择处理方式（回滚会恢复为修改前的状态）：",
                                   1, 15);
+            bd_thaw_all();
             if (r == BD_POPUP_SUPPRESSED) {
                 /* 启动静默期：不改动基线，静默期结束后会再次告警 */
                 free_vals(current, curCount);

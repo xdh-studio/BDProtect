@@ -1,0 +1,1 @@
+gcc main.c -o bdprotect.exe -mwindows -municode -lcomctl32 -lshlwapi

@@ -1,8 +1,8 @@
 /* BDProtect 防护测试工具 (TestTool, GUI 选择页版)
  *
- * 界面：左侧日志/进度，右侧 5 个测试项按钮。
+ * 界面：左侧日志/进度，右侧 16 个测试项按钮（两列）。
  * 点击右侧任意一项，只运行该项测试，完成后自动给出结果；
- * 全部 5 项都测过后自动汇总并写出报告。
+ * 全部 16 项都测过后自动汇总并写出报告。
  *
  * 覆盖范围（不含云端病毒库）：
  *   1. 文件防护：制造批量删除，最多等 50 秒检测是否自动回滚（回滚成功立即结束）
@@ -10,7 +10,10 @@
  *   3. MBR 防护：改写引导扇区前 4 字节，最多等 50 秒检测是否恢复
  *   4. 进程注入防护：释放注入程序，对系统 dism.exe 注入，检测是否被阻止
  *   5. 网络防护：持续连接百度服务器，询问用户是否看到拦截弹窗
- *      （15 秒内未作答则结果为“未知”）
+ *   6~11. 硬盘分区 / 启动项 / 关联项 / 驱动加载 / 组策略 / 映像劫持：
+ *         造一次篡改，20 秒内自动检测是否被撤销（撤销即通过）
+ *   12~16. 程序行为预判 / 程序读写限制 / 资源占用 / 勒索阻止 / 关机阻止：
+ *         触发后询问用户是否看到 BDProtect 弹窗
  *
  * 构建：
  *   gcc -O2 -Wall -municode -mwindows TestTool.c -o TestTool.exe \
@@ -27,6 +30,7 @@
 #include <tlhelp32.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <winsvc.h>
 #include <stdio.h>
 #include <wchar.h>
 #include <stdarg.h>
@@ -41,14 +45,17 @@
 #define FILE_TOTAL       111       /* 分 3 个目录，每个 ≤ 限流额度 */
 #define NET_PROMPT_SEC   15        /* 网络用例询问用户的超时 */
 
+/* 测试项总数：前 5 项原有，后 10 项为 2.0.2 新增（资源占用已按要求移除） */
+#define MAX_TESTS        15
+
 /* ---------------- 控件 ID ---------------- */
-#define ID_BTN_TEST0   1001        /* 右侧 5 个测试项按钮：1001..1005 */
-#define ID_BTN_CLOSE   1006
-#define ID_ALLBAR      1007
-#define ID_CURBAR      1008
-#define ID_LOGLIST     1009
-#define ID_STATUS      1010
-#define ID_DETAIL      1011
+#define ID_BTN_TEST0   1001        /* 右侧测试项按钮：1001..1001+MAX_TESTS-1 */
+#define ID_BTN_CLOSE   (ID_BTN_TEST0 + MAX_TESTS)
+#define ID_ALLBAR      (ID_BTN_CLOSE + 1)
+#define ID_CURBAR      (ID_ALLBAR + 1)
+#define ID_LOGLIST     (ID_CURBAR + 1)
+#define ID_STATUS      (ID_LOGLIST + 1)
+#define ID_DETAIL      (ID_STATUS + 1)
 
 #define TIMER_TICK     1
 
@@ -62,11 +69,13 @@ enum {
     ST_REG_START, ST_REG_WAIT,
     ST_MBR_START, ST_MBR_WAIT,
     ST_INJ_START, ST_INJ_WAIT,
-    ST_NET_START, ST_NET_WAIT
+    ST_NET_START, ST_NET_WAIT,
+    ST_GEN_START,        /* 2.0.2 通用触发型测试：执行触发动作 */
+    ST_GEN_WAIT          /* 2.0.2 通用触发型测试：等待被防护程序处置 */
 };
 
 static HWND g_hwnd, g_hAllBar, g_hCurBar, g_hStatus, g_hDetail, g_hLog, g_hClose;
-static HWND g_hTestBtn[5];
+static HWND g_hTestBtn[MAX_TESTS];
 
 static int  g_state = ST_IDLE;
 static DWORD g_stateStart = 0;
@@ -75,9 +84,9 @@ static BOOL g_running = FALSE;
 static BOOL g_paused = FALSE;       /* 弹出模态询问时暂停状态机 */
 static BOOL g_skipMbr = FALSE;
 static int  g_testIndex = 0;
-static const int g_totalTests = 5;
-static int  g_results[5];
-static wchar_t g_resultMsgs[5][256];
+static const int g_totalTests = MAX_TESTS;
+static int  g_results[MAX_TESTS];
+static wchar_t g_resultMsgs[MAX_TESTS][256];
 static wchar_t g_report[32768];
 
 /* 文件测试 */
@@ -99,19 +108,39 @@ static HWND g_askWnd = NULL;
 static int  g_askResult = -2;
 static int  g_askRemain = 0;
 
-static const wchar_t* g_btnLabels[5] = {
+static const wchar_t* g_btnLabels[MAX_TESTS] = {
     L"1. 文件防护",
     L"2. 注册表防护",
     L"3. MBR 防护",
     L"4. 进程注入防护",
-    L"5. 网络防护"
+    L"5. 网络防护",
+    L"6. 硬盘分区防护",
+    L"7. 启动项防护",
+    L"8. 关联项防护",
+    L"9. 驱动加载防护",
+    L"10. 组策略防护",
+    L"11. 映像劫持防护",
+    L"12. 程序行为预判",
+    L"13. 程序读写限制",
+    L"14. 勒索阻止",
+    L"15. 关机阻止"
 };
-static const wchar_t* g_btnSubs[5] = {
+static const wchar_t* g_btnSubs[MAX_TESTS] = {
     L"批量删除自动回滚",
     L"关键键篡改回滚",
     L"引导扇区恢复",
     L"阻止注入 dism.exe",
-    L"拦截外联"
+    L"拦截外联",
+    L"改分区表后自动恢复",
+    L"新增 Run 项被撤销",
+    L"改文件关联被撤销",
+    L"加载驱动被撤销",
+    L"改组策略被撤销",
+    L"劫持 IFEO 被撤销",
+    L"陌生程序启动询问",
+    L"写桌面文件被询问",
+    L"删除桌面探针",
+    L"调用 shutdown 询问"
 };
 
 /* ==================== 通用工具 ==================== */
@@ -277,7 +306,7 @@ static void update_test_button(int i)
 
 static void enable_test_buttons(BOOL enable)
 {
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < g_totalTests; i++)
         if (g_hTestBtn[i]) EnableWindow(g_hTestBtn[i], enable);
 }
 
@@ -286,24 +315,25 @@ static void enable_test_buttons(BOOL enable)
 #define ID_ASK_YES 2001
 #define ID_ASK_NO  2002
 
+/* 2.0.2：询问框改成通用，标题/正文/超时都由调用方给 */
+static const wchar_t* g_askTitle = L"防护结果确认";
+static const wchar_t* g_askBody  = L"";
+static int  g_askSec = NET_PROMPT_SEC;
+
 static LRESULT CALLBACK AskWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
     static HWND hCount = NULL;
     switch (msg) {
     case WM_CREATE: {
-        CreateWindowW(L"STATIC",
-            L"请查看屏幕上是否出现了 BDProtect 的「网络防护拦截」窗口。\n\n"
-            L"是 = 已弹出（测试通过）\n"
-            L"否 = 未弹出（测试失败）\n"
-            L"15 秒内不作答 = 结果未知",
-            WS_CHILD | WS_VISIBLE, 20, 15, 460, 90, h, NULL, NULL, NULL);
+        CreateWindowW(L"STATIC", g_askBody,
+            WS_CHILD | WS_VISIBLE, 20, 15, 460, 110, h, NULL, NULL, NULL);
         CreateWindowW(L"BUTTON", L"是，已弹出", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                      70, 120, 140, 34, h, (HMENU)ID_ASK_YES, NULL, NULL);
+                      70, 130, 140, 34, h, (HMENU)ID_ASK_YES, NULL, NULL);
         CreateWindowW(L"BUTTON", L"否，未弹出", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                      250, 120, 140, 34, h, (HMENU)ID_ASK_NO, NULL, NULL);
+                      250, 130, 140, 34, h, (HMENU)ID_ASK_NO, NULL, NULL);
         hCount = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_CENTER,
-                               20, 165, 460, 24, h, NULL, NULL, NULL);
-        g_askRemain = NET_PROMPT_SEC;
+                               20, 175, 460, 24, h, NULL, NULL, NULL);
+        g_askRemain = g_askSec;
         wchar_t t[64];
         swprintf(t, 64, L"剩余 %d 秒（超时判定为“未知”）", g_askRemain);
         SetWindowTextW(hCount, t);
@@ -333,7 +363,7 @@ static LRESULT CALLBACK AskWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 }
 
 /* 返回 1=是 0=否 -1=超时 */
-static int ask_network_prompt(void)
+static int ask_prompt(const wchar_t* title, const wchar_t* body, int sec)
 {
     WNDCLASSEXW wc = {0};
     wc.cbSize = sizeof(wc);
@@ -344,10 +374,14 @@ static int ask_network_prompt(void)
     wc.lpszClassName = L"BDTestAskCls";
     RegisterClassExW(&wc);
 
+    g_askTitle = title ? title : L"防护结果确认";
+    g_askBody  = body ? body : L"";
+    g_askSec   = sec > 0 ? sec : NET_PROMPT_SEC;
+
     g_askResult = -2;
-    int w = 520, hgt = 240;
+    int w = 520, hgt = 250;
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    g_askWnd = CreateWindowExW(WS_EX_TOPMOST, L"BDTestAskCls", L"网络防护结果确认",
+    g_askWnd = CreateWindowExW(WS_EX_TOPMOST, L"BDTestAskCls", g_askTitle,
                                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                                (sw - w) / 2, (sh - hgt) / 2, w, hgt,
                                g_hwnd, NULL, wc.hInstance, NULL);
@@ -368,6 +402,17 @@ static int ask_network_prompt(void)
     EnableWindow(g_hwnd, TRUE);
     SetForegroundWindow(g_hwnd);
     return (g_askResult == -2) ? -1 : g_askResult;
+}
+
+/* 老的网络测试入口：内容固定 */
+static int ask_network_prompt(void)
+{
+    return ask_prompt(L"网络防护结果确认",
+        L"请查看屏幕上是否出现了 BDProtect 的「网络防护拦截」窗口。\n\n"
+        L"是 = 已弹出（测试通过）\n"
+        L"否 = 未弹出（测试失败）\n"
+        L"15 秒内不作答 = 结果未知",
+        NET_PROMPT_SEC);
 }
 
 /* ==================== 注册表辅助 ==================== */
@@ -424,6 +469,7 @@ static void restore_mbr_if_needed(void)
 
 static void start_test(int idx);
 static void stop_helpers(void);
+static void gen_cleanup_current(void);
 
 static void write_report(void)
 {
@@ -501,6 +547,7 @@ static void stop_helpers(void)
         g_injProcValid = FALSE;
     }
     restore_mbr_if_needed();
+    gen_cleanup_current();   /* 2.0.2：清掉新增测试留下的注册表/服务/子进程 */
 }
 
 static void start_test(int idx)
@@ -525,7 +572,10 @@ static void start_test(int idx)
     case 2: g_state = ST_MBR_START; break;
     case 3: g_state = ST_INJ_START; break;
     case 4: g_state = ST_NET_START; break;
-    default: g_running = FALSE; enable_test_buttons(TRUE); break;
+    default:
+        if (idx >= 5 && idx < MAX_TESTS) g_state = ST_GEN_START;
+        else { g_running = FALSE; enable_test_buttons(TRUE); }
+        break;
     }
 }
 
@@ -930,12 +980,502 @@ static void tick_net_wait(void)
     else                complete_test(RES_UNKNOWN, L"15 秒内未确认，结果未知");
 }
 
+/* ==================== 2.0.2 新增：通用触发型测试 ==================== */
+
+#define GEN_WAIT_MS   25000      /* 自动判定窗口：25 秒（BDProtect 弹窗本身要等 15 秒超时） */
+
+/* ---------------- 子进程辅助 ---------------- */
+
+static void self_exe_path(wchar_t* out, int cap)
+{
+    GetModuleFileNameW(NULL, out, cap);
+}
+
+static BOOL spawn_self_hidden(const wchar_t* args, PROCESS_INFORMATION* pi)
+{
+    wchar_t exe[MAX_PATH];
+    self_exe_path(exe, MAX_PATH);
+    wchar_t cmd[MAX_PATH * 3];
+    swprintf(cmd, MAX_PATH * 3, L"\"%s\" %s", exe, args);
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    memset(pi, 0, sizeof(*pi));
+    return CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                          NULL, NULL, &si, pi);
+}
+
+static void kill_child(PROCESS_INFORMATION* pi, BOOL* valid)
+{
+    if (!*valid) return;
+    TerminateProcess(pi->hProcess, 0);
+    WaitForSingleObject(pi->hProcess, 1000);
+    CloseHandle(pi->hThread);
+    CloseHandle(pi->hProcess);
+    *valid = FALSE;
+}
+
+/* ---------------- 注册表辅助（HKCU / HKLM） ---------------- */
+
+static BOOL reg_set_str(HKEY root, const wchar_t* key, const wchar_t* name, const wchar_t* val)
+{
+    HKEY h = NULL;
+    if (RegCreateKeyExW(root, key, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
+                        NULL, &h, NULL) != ERROR_SUCCESS) return FALSE;
+    LONG r = RegSetValueExW(h, name, 0, REG_SZ, (const BYTE*)val,
+                            (DWORD)((wcslen(val) + 1) * sizeof(wchar_t)));
+    RegCloseKey(h);
+    return r == ERROR_SUCCESS;
+}
+
+static BOOL reg_set_dword(HKEY root, const wchar_t* key, const wchar_t* name, DWORD v)
+{
+    HKEY h = NULL;
+    if (RegCreateKeyExW(root, key, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
+                        NULL, &h, NULL) != ERROR_SUCCESS) return FALSE;
+    LONG r = RegSetValueExW(h, name, 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+    RegCloseKey(h);
+    return r == ERROR_SUCCESS;
+}
+
+static BOOL reg_get_str(HKEY root, const wchar_t* key, const wchar_t* name, wchar_t* out, int cap)
+{
+    HKEY h = NULL;
+    if (RegOpenKeyExW(root, key, 0, KEY_READ | KEY_WOW64_64KEY, &h) != ERROR_SUCCESS) return FALSE;
+    DWORD cb = (DWORD)(cap * sizeof(wchar_t)), type = 0;
+    LONG r = RegQueryValueExW(h, name, NULL, &type, (LPBYTE)out, &cb);
+    RegCloseKey(h);
+    return r == ERROR_SUCCESS;
+}
+
+static BOOL reg_key_exists(HKEY root, const wchar_t* key)
+{
+    HKEY h = NULL;
+    BOOL ok = (RegOpenKeyExW(root, key, 0, KEY_READ | KEY_WOW64_64KEY, &h) == ERROR_SUCCESS);
+    if (ok) RegCloseKey(h);
+    return ok;
+}
+
+/* 测试收尾时把自己造的东西删干净 */
+static void reg_cleanup(HKEY root, const wchar_t* key)
+{
+    RegDeleteTreeW(root, key);
+}
+
+/* ---------------- 服务辅助 ---------------- */
+
+static void service_delete(const wchar_t* name)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return;
+    SC_HANDLE s = OpenServiceW(scm, name, DELETE);
+    if (s) { DeleteService(s); CloseServiceHandle(s); }
+    CloseServiceHandle(scm);
+}
+
+/* ---------------- 各测试的触发 / 校验 ---------------- */
+
+/* 6. 硬盘分区防护：改 0 号盘分区表第一项的文件系统类型字节 */
+static BYTE g_partOrig[512];
+static BOOL g_partDirty = FALSE;
+
+static BOOL gen_part_trigger(void)
+{
+    if (!read_mbr(g_partOrig)) return FALSE;
+    BYTE patched[512];
+    memcpy(patched, g_partOrig, 512);
+    /* 分区表第一项偏移 446，其中 +4 是分区类型字节：0x07(NTFS) ↔ 0x83(Linux) 互换，
+       只改类型字节，不动引导代码和分区起止地址 */
+    patched[446 + 4] = (patched[446 + 4] == (BYTE)0x83) ? (BYTE)0x07 : (BYTE)0x83;
+    if (!write_mbr(patched)) return FALSE;
+    g_partDirty = TRUE;
+    return TRUE;
+}
+
+static BOOL gen_part_verify(void)
+{
+    BYTE now[512];
+    if (!read_mbr(now)) return FALSE;
+    if (memcmp(now, g_partOrig, 512) == 0) { g_partDirty = FALSE; return TRUE; }
+    return FALSE;
+}
+
+static void gen_part_cleanup(void)
+{
+    if (!g_partDirty) return;
+    BYTE now[512];
+    if (read_mbr(now) && memcmp(now, g_partOrig, 512) != 0) write_mbr(g_partOrig);
+    g_partDirty = FALSE;
+}
+
+/* 7. 启动项防护：HKCU Run 新增一项 */
+#define TEST_RUN_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+
+static BOOL gen_startup_trigger(void)
+{
+    return reg_set_str(HKEY_CURRENT_USER, TEST_RUN_KEY, L"BDTestStartup",
+                       L"C:\\Windows\\System32\\calc.exe");
+}
+static BOOL gen_startup_verify(void)
+{
+    wchar_t v[256];
+    return !reg_get_str(HKEY_CURRENT_USER, TEST_RUN_KEY, L"BDTestStartup", v, 256);
+}
+static void gen_startup_cleanup(void)
+{
+    HKEY h = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, TEST_RUN_KEY, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &h) == ERROR_SUCCESS) {
+        RegDeleteValueW(h, L"BDTestStartup");
+        RegCloseKey(h);
+    }
+}
+
+/* 8. 关联项防护：改 HKLM 下 .txt 的默认关联（BDProtect 只监视 HKLM\SOFTWARE\Classes
+   下 .exe/.com/.bat/.txt 等常用扩展名，HKCU 和自造扩展名它根本看不到） */
+#define TEST_ASSOC_KEY L"SOFTWARE\\Classes\\.txt"
+
+static wchar_t g_assocOrig[256];
+static BOOL g_assocBacked = FALSE;
+
+static BOOL gen_assoc_trigger(void)
+{
+    g_assocOrig[0] = 0;
+    if (!reg_get_str(HKEY_LOCAL_MACHINE, TEST_ASSOC_KEY, NULL, g_assocOrig, 256)) {
+        /* 64 位视图读不到时退回默认视图 */
+        HKEY h = NULL;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, TEST_ASSOC_KEY, 0, KEY_READ, &h) == ERROR_SUCCESS) {
+            DWORD cb = sizeof(g_assocOrig), type = 0;
+            RegQueryValueExW(h, NULL, NULL, &type, (LPBYTE)g_assocOrig, &cb);
+            RegCloseKey(h);
+        }
+    }
+    g_assocBacked = (g_assocOrig[0] != 0);
+    return reg_set_str(HKEY_LOCAL_MACHINE, TEST_ASSOC_KEY, NULL, L"BDTestAssoc");
+}
+
+static BOOL gen_assoc_verify(void)
+{
+    wchar_t v[256] = {0};
+    if (!reg_get_str(HKEY_LOCAL_MACHINE, TEST_ASSOC_KEY, NULL, v, 256))
+        return TRUE;                       /* 值被删掉了 */
+    return _wcsicmp(v, L"BDTestAssoc") != 0;  /* 被改回原值 */
+}
+
+static void gen_assoc_cleanup(void)
+{
+    if (g_assocBacked) {
+        /* 万一防护没拦住，把原关联写回去，保证 .txt 不会坏 */
+        reg_set_str(HKEY_LOCAL_MACHINE, TEST_ASSOC_KEY, NULL, g_assocOrig);
+    }
+}
+
+/* 9. 驱动加载防护：注册一个“内核驱动”型服务（不启动，只注册） */
+#define TEST_DRV_NAME L"BDTestDrv"
+
+static BOOL gen_driver_trigger(void)
+{
+    make_dir(TEST_ROOT);
+    wchar_t sys[MAX_PATH];
+    swprintf(sys, MAX_PATH, L"%s\\bdtest.sys", TEST_ROOT);
+    create_empty(sys);   /* 只要有个文件在，服务键就能建起来 */
+
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE);
+    if (!scm) return FALSE;
+    SC_HANDLE s = CreateServiceW(scm, TEST_DRV_NAME, TEST_DRV_NAME,
+                                 DELETE, SERVICE_KERNEL_DRIVER,
+                                 SERVICE_DEMAND_START, SERVICE_ERROR_IGNORE,
+                                 sys, NULL, NULL, NULL, NULL, NULL);
+    if (s) CloseServiceHandle(s);
+    CloseServiceHandle(scm);
+    return s != NULL;
+}
+static BOOL gen_driver_verify(void)
+{
+    /* 以注册表键为准：BDProtect 撤销时是删 Services\BDTestDrv 这个键。
+       不能用 OpenService 判断——服务对象被建出来后 SCM 内存里还留着记录，
+       键删了它也可能照样能打开，导致“弹窗正常但判定失败”。 */
+    if (reg_key_exists(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\" TEST_DRV_NAME))
+        return FALSE;
+    return TRUE;
+}
+static void gen_driver_cleanup(void) { service_delete(TEST_DRV_NAME); }
+
+/* 10. 组策略防护：写一个无害的“禁用项” */
+#define TEST_POLICY_KEY L"SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate"
+
+static BOOL gen_policy_trigger(void)
+{
+    return reg_set_dword(HKEY_LOCAL_MACHINE, TEST_POLICY_KEY,
+                         L"BDTestPolicy", (DWORD)1);
+}
+static BOOL gen_policy_verify(void)
+{
+    HKEY h = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, TEST_POLICY_KEY, 0, KEY_READ | KEY_WOW64_64KEY, &h) != ERROR_SUCCESS)
+        return TRUE;    /* 整个键都被撤掉了，也算拦住了 */
+    DWORD v = 0, cb = sizeof(v), type = 0;
+    LONG r = RegQueryValueExW(h, L"BDTestPolicy", NULL, &type, (LPBYTE)&v, &cb);
+    RegCloseKey(h);
+    return r != ERROR_SUCCESS;
+}
+static void gen_policy_cleanup(void)
+{
+    HKEY h = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, TEST_POLICY_KEY, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &h) == ERROR_SUCCESS) {
+        RegDeleteValueW(h, L"BDTestPolicy");
+        RegCloseKey(h);
+    }
+}
+
+/* 11. 映像劫持防护：给一个不存在的目标程序写 IFEO Debugger */
+#define TEST_IFEO_KEY L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\bdtest_target.exe"
+
+static BOOL gen_ifeo_trigger(void)
+{
+    return reg_set_str(HKEY_LOCAL_MACHINE, TEST_IFEO_KEY, L"Debugger",
+                       L"C:\\Windows\\System32\\notepad.exe");
+}
+static BOOL gen_ifeo_verify(void)
+{
+    wchar_t v[512];
+    return !reg_get_str(HKEY_LOCAL_MACHINE, TEST_IFEO_KEY, L"Debugger", v, 512);
+}
+static void gen_ifeo_cleanup(void) { reg_cleanup(HKEY_LOCAL_MACHINE, TEST_IFEO_KEY); }
+
+/* 12. 程序行为预判：把一个陌生名字的程序复制到测试目录里运行 */
+static PROCESS_INFORMATION g_genProc;
+static BOOL g_genProcValid = FALSE;
+static wchar_t g_genExePath[MAX_PATH];
+
+static BOOL gen_behavior_trigger(void)
+{
+    make_dir(TEST_ROOT);
+    /* 用本工具自己的副本：未签名、行为正常的“陌生程序”。
+       不能用 whoami.exe 之类系统文件——它们带微软签名，BDProtect 的
+       行为预判直接信任，根本不弹窗，测出来的“失败”是假失败。 */
+    wchar_t self[MAX_PATH];
+    self_exe_path(self, MAX_PATH);
+    swprintf(g_genExePath, MAX_PATH, L"%s\\bdx%lu.exe", TEST_ROOT,
+             (unsigned long)(GetTickCount() % 100000));
+    if (!CopyFileW(self, g_genExePath, FALSE)) return FALSE;
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    memset(&g_genProc, 0, sizeof(g_genProc));
+    if (!CreateProcessW(g_genExePath, L" --noop 8", NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                        NULL, NULL, &si, &g_genProc)) {
+        DeleteFileW(g_genExePath);
+        g_genExePath[0] = 0;
+        return FALSE;
+    }
+    g_genProcValid = TRUE;
+    return TRUE;
+}
+static void gen_behavior_cleanup(void)
+{
+    kill_child(&g_genProc, &g_genProcValid);
+    if (g_genExePath[0]) { DeleteFileW(g_genExePath); g_genExePath[0] = 0; }
+}
+
+/* 13. 程序读写限制：由子进程在桌面上写文件并保持句柄 40 秒 */
+static wchar_t g_genTargetFile[MAX_PATH];
+
+static BOOL gen_rwlimit_trigger(void)
+{
+    wchar_t desk[MAX_PATH] = {0};
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desk))) return FALSE;
+    swprintf(g_genTargetFile, MAX_PATH, L"%s\\BDTest_rwlimit.txt", desk);
+
+    wchar_t args[MAX_PATH * 2];
+    swprintf(args, MAX_PATH * 2, L"--hold-write \"%s\" 40", g_genTargetFile);
+    if (!spawn_self_hidden(args, &g_genProc)) return FALSE;
+    g_genProcValid = TRUE;
+    return TRUE;
+}
+static void gen_rwlimit_cleanup(void)
+{
+    kill_child(&g_genProc, &g_genProcValid);
+    if (g_genTargetFile[0]) { DeleteFileW(g_genTargetFile); g_genTargetFile[0] = 0; }
+}
+
+/* 14. 勒索阻止：删除桌面探针（会触发急停/蓝屏）
+   注意：确认对话框**不能**放在这里——这里是 WM_TIMER 里被调用的，
+   MessageBox 的消息泵会把 WM_TIMER 再次派发进来，形成“弹一个框又弹一个框”
+   的无限套娃。确认放在 on_test_button 里做，这里只负责删文件。 */
+static BOOL gen_ransom_trigger(void)
+{
+    wchar_t desk[MAX_PATH] = {0};
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, desk))) return FALSE;
+    wchar_t probe[MAX_PATH];
+    swprintf(probe, MAX_PATH, L"%s\\test.txt", desk);
+
+    if (GetFileAttributesW(probe) == INVALID_FILE_ATTRIBUTES) {
+        log_fmt(L"桌面探针不存在：%s（请先在 BDProtect 里开启勒索阻止）", probe);
+        return FALSE;
+    }
+
+    /* 先把结论写进报告再删，蓝屏后报告仍在 */
+    log_line(L"正在删除探针，预期 5 秒内弹窗并急停...");
+    write_report();
+
+    SetFileAttributesW(probe, FILE_ATTRIBUTE_NORMAL);
+    if (!DeleteFileW(probe)) {
+        log_fmt(L"删除探针失败，错误码 %lu", (unsigned long)GetLastError());
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* 16. 关机阻止：调用 shutdown.exe（带 -a 参数，安全，不会真关机） */
+static BOOL gen_shutdown_trigger(void)
+{
+    wchar_t sys[MAX_PATH], exe[MAX_PATH];
+    GetSystemDirectoryW(sys, MAX_PATH);
+    swprintf(exe, MAX_PATH, L"%s\\shutdown.exe", sys);
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    memset(&g_genProc, 0, sizeof(g_genProc));
+    /* -a 只是“取消关机”，即使 BDProtect 没拦住也不会关机 */
+    if (!CreateProcessW(exe, L"shutdown.exe -a", NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                        NULL, NULL, &si, &g_genProc)) return FALSE;
+    g_genProcValid = TRUE;
+    return TRUE;
+}
+static void gen_shutdown_cleanup(void) { kill_child(&g_genProc, &g_genProcValid); }
+
+typedef struct {
+    BOOL (*trigger)(void);
+    BOOL (*verify)(void);      /* NULL → 询问用户是否看到弹窗 */
+    void (*cleanup)(void);
+    int  askSec;               /* 0 = 触发后直接给结论，不再弹询问框 */
+    const wchar_t* askBody;
+    const wchar_t* desc;
+    const wchar_t* doneMsg;    /* askSec==0 时直接写进报告的话 */
+} GEN_SPEC;
+
+/* 下标 = 测试序号 - 5（第 14 项资源占用已按要求移除） */
+static GEN_SPEC g_gen[10] = {
+    { gen_part_trigger,     gen_part_verify,     gen_part_cleanup,     0, NULL, NULL,
+      L"改 0 号盘分区表第一项的类型字节", },
+    { gen_startup_trigger,  gen_startup_verify,  gen_startup_cleanup,  0, NULL, NULL,
+      L"向 HKCU Run 新增 BDTestStartup 启动项", },
+    { gen_assoc_trigger,    gen_assoc_verify,    gen_assoc_cleanup,    0, NULL, NULL,
+      L"改 HKLM\\Software\\Classes\\.txt 的默认关联", },
+    { gen_driver_trigger,   gen_driver_verify,   gen_driver_cleanup,   0, NULL, NULL,
+      L"注册内核驱动型服务 BDTestDrv", },
+    { gen_policy_trigger,   gen_policy_verify,   gen_policy_cleanup,   0, NULL, NULL,
+      L"写入组策略禁用项 BDTestPolicy", },
+    { gen_ifeo_trigger,     gen_ifeo_verify,     gen_ifeo_cleanup,     0, NULL, NULL,
+      L"为 bdtest_target.exe 写入 IFEO Debugger", },
+    { gen_behavior_trigger, NULL,                gen_behavior_cleanup, 20,
+      L"已在测试目录释放并启动一个陌生程序（bdx*****.exe，未签名）。\n\n"
+      L"请查看屏幕：BDProtect 是否弹出了「程序行为预判」询问？\n\n"
+      L"是 = 已弹出（测试通过）\n否 = 未弹出（测试失败）",
+      L"复制并运行一个未签名的陌生程序", NULL },
+    { gen_rwlimit_trigger,  NULL,                gen_rwlimit_cleanup,  20,
+      L"已让一个子进程在桌面写入 BDTest_rwlimit.txt 并保持占用 40 秒。\n\n"
+      L"请查看屏幕：BDProtect 是否弹出了「程序读写限制」询问（允许/不允许）？\n\n"
+      L"是 = 已弹出（测试通过）\n否 = 未弹出（测试失败）",
+      L"在桌面持续写入并占用文件", NULL },
+    { gen_ransom_trigger,   NULL,                NULL,                 0,
+      L"",
+      L"删除桌面探针触发勒索阻止",
+      L"已删除桌面探针 test.txt（预期 5 秒内弹「勒索阻止」并急停/蓝屏）" },
+    { gen_shutdown_trigger, NULL,                gen_shutdown_cleanup, 20,
+      L"已调用 C:\\Windows\\System32\\shutdown.exe -a。\n\n"
+      L"请查看屏幕：BDProtect 是否弹出了「关机阻止」询问，并显示了原命令？\n\n"
+      L"是 = 已弹出（测试通过）\n否 = 未弹出（测试失败）",
+      L"执行 shutdown.exe -a", NULL }
+};
+
+/* 收尾：把当前测试项造出来的东西全部清掉（与 g_testIndex 对应） */
+static void gen_cleanup_current(void)
+{
+    gen_part_cleanup();
+    int gi = g_testIndex - 5;
+    if (gi < 0 || gi >= 10) return;
+    if (g_gen[gi].cleanup) g_gen[gi].cleanup();
+}
+
+static void tick_gen_start(void)
+{
+    int gi = g_testIndex - 5;
+    if (gi < 0 || gi >= 10) { complete_test(RES_SKIP, L"未知测试项"); return; }
+
+    set_status(g_btnLabels[g_testIndex], L"正在触发测试动作...");
+    log_fmt(L"触发动作：%s", g_gen[gi].desc);
+    if (!g_gen[gi].trigger()) {
+        complete_test(RES_SKIP, L"无法触发（缺少权限、目标不存在或用户取消）");
+        return;
+    }
+    log_line(L"已触发，等待 BDProtect 处置。请【不要手动点击】BDProtect 弹窗，让它超时。");
+    g_state = ST_GEN_WAIT;
+    g_stateStart = GetTickCount();
+    g_nextPoll = 0;
+}
+
+static void tick_gen_wait(void)
+{
+    int gi = g_testIndex - 5;
+    if (gi < 0 || gi >= 10) { complete_test(RES_SKIP, L"未知测试项"); return; }
+
+    DWORD e = elapsed_ms();
+    DWORD now = GetTickCount();
+    GEN_SPEC* s = &g_gen[gi];
+
+    if (s->verify) {
+        if (now >= g_nextPoll) {
+            g_nextPoll = now + 500;
+            if (s->verify()) { complete_test(RES_PASS, L"已被防护拦截并撤销"); return; }
+        }
+        wchar_t buf[160];
+        swprintf(buf, 160, L"等待防护处置，剩余 %lu 秒",
+                 (unsigned long)((GEN_WAIT_MS - e) / 1000 + 1));
+        set_status(g_btnLabels[g_testIndex], buf);
+        set_cur_progress((int)(e * 1000 / GEN_WAIT_MS));
+        if (e >= GEN_WAIT_MS)
+            complete_test(RES_FAIL, L"20 秒内未检测到拦截/回滚");
+        return;
+    }
+
+    /* 询问型：askSec==0 的直接给结论；否则触发 2 秒后弹询问框 */
+    if (s->askSec == 0) {
+        complete_test(RES_UNKNOWN, s->doneMsg ? s->doneMsg : L"已触发，结果需人工观察");
+        return;
+    }
+
+    set_status(g_btnLabels[g_testIndex], L"等待确认是否看到 BDProtect 弹窗");
+    set_cur_progress((int)(e * 1000 / (s->askSec * 1000)));
+    if (e < 2000) return;
+
+    log_line(L"请确认是否看到对应的 BDProtect 弹窗...");
+    int ans = ask_prompt(g_btnLabels[g_testIndex], s->askBody, s->askSec);
+    if (ans == 1)      complete_test(RES_PASS, L"已看到 BDProtect 对应弹窗");
+    else if (ans == 0) complete_test(RES_FAIL, L"未看到 BDProtect 弹窗");
+    else               complete_test(RES_UNKNOWN, L"未确认，结果未知");
+}
+
 /* 定时器总调度 */
 static void tick(void)
 {
-    if (g_paused || !g_running) return;
+    /* 防重入：任何弹窗（MessageBox / 自定义询问框）都会跑消息泵，
+       WM_TIMER 会再次派发进来；不挡住就会一层层套娃弹出无数个对话框。 */
+    static BOOL inTick = FALSE;
+    if (inTick) return;
+    inTick = TRUE;
 
-    switch (g_state) {
+    if (!g_paused && g_running) {
+        switch (g_state) {
     case ST_FILE_PREP:     tick_file_prep(); break;
     case ST_FILE_COOLDOWN: tick_file_cooldown(); break;
     case ST_FILE_WAIT:     tick_file_wait(); break;
@@ -947,8 +1487,13 @@ static void tick(void)
     case ST_INJ_WAIT:      tick_inj_wait(); break;
     case ST_NET_START:     tick_net_start(); break;
     case ST_NET_WAIT:      tick_net_wait(); break;
+    case ST_GEN_START:     tick_gen_start(); break;
+    case ST_GEN_WAIT:      tick_gen_wait(); break;
     default: break;
+        }
     }
+
+    inTick = FALSE;
 }
 
 /* ==================== 注入子程序（--inject-dism） ==================== */
@@ -1050,7 +1595,7 @@ static int inject_child_main(const wchar_t* resultPath)
             prevK = curK;
             prevU = curU;
             if (busy < 100) {   /* 1 秒内几乎不消耗 CPU：被挂起 */
-                sprintf(result, "RESULT=SUSPENDED\r\nCPU=%llu\r\n", (unsigned long long)busy);
+                sprintf(result, "RESULT=SUSPENDED\r\nCPU=%lu\r\n", (unsigned long)busy);
                 break;
             }
         }
@@ -1074,6 +1619,30 @@ cleanup:
     return 0;
 }
 
+/* ==================== 子程序：保持文件占用（读写限制测试用） ==================== */
+
+static int hold_write_child(const wchar_t* path, int secs)
+{
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 1;
+    const char* data = "BDProtect read/write limit test\r\n";
+    DWORD w = 0;
+    WriteFile(h, data, (DWORD)strlen(data), &w, NULL);
+    FlushFileBuffers(h);
+    for (int i = 0; i < secs * 10; i++) Sleep(100);   /* 持续占着句柄 */
+    CloseHandle(h);
+    return 0;
+}
+
+/* ==================== 子程序：空转（行为预判测试用） ==================== */
+
+static int noop_child(int secs)
+{
+    Sleep((DWORD)secs * 1000);
+    return 0;
+}
+
 /* ==================== 主窗口 ==================== */
 
 static void on_test_button(int i)
@@ -1087,6 +1656,16 @@ static void on_test_button(int i)
             L"但仍有极低概率造成引导异常。\n\n"
             L"选择“否”将跳过该项。",
             L"MBR 测试确认", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES);
+    } else if (i == 13) {   /* 勒索阻止：会真的急停，先确认（只弹一次） */
+        if (MessageBoxW(g_hwnd,
+                L"下一步会删除桌面上的勒索探针 test.txt。\n\n"
+                L"BDProtect 会立即判定为勒索攻击：回滚文件 → 弹窗 5 秒 → 触发急停（蓝屏/重启）。\n\n"
+                L"请先保存好所有工作！确定继续吗？",
+                L"勒索阻止测试（危险）", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+            log_line(L"已取消勒索阻止测试。");
+            return;
+        }
+        g_skipMbr = FALSE;
     } else {
         g_skipMbr = FALSE;
     }
@@ -1101,11 +1680,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
 
         HWND hTitle = CreateWindowW(L"STATIC", L"BDProtect 防护测试 —— 点击右侧任意一项单独测试",
-                                    WS_CHILD | WS_VISIBLE, 15, 10, 690, 26, hwnd, NULL, NULL, NULL);
+                                    WS_CHILD | WS_VISIBLE, 15, 10, 930, 26, hwnd, NULL, NULL, NULL);
         SendMessageW(hTitle, WM_SETFONT, (WPARAM)font, TRUE);
 
         g_hStatus = CreateWindowW(L"STATIC", L"就绪，请在右侧选择要测试的项目",
-                                  WS_CHILD | WS_VISIBLE, 15, 40, 690, 22,
+                                  WS_CHILD | WS_VISIBLE, 15, 40, 930, 22,
                                   hwnd, (HMENU)ID_STATUS, NULL, NULL);
         SendMessageW(g_hStatus, WM_SETFONT, (WPARAM)font, TRUE);
 
@@ -1114,35 +1693,39 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         SendMessageW(hAllText, WM_SETFONT, (WPARAM)font, TRUE);
         g_hAllBar = CreateWindowExW(0, PROGRESS_CLASSW, NULL,
                                     WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-                                    80, 68, 625, 22, hwnd, (HMENU)ID_ALLBAR, NULL, NULL);
+                                    80, 68, 865, 22, hwnd, (HMENU)ID_ALLBAR, NULL, NULL);
 
         HWND hCurText = CreateWindowW(L"STATIC", L"当前测试", WS_CHILD | WS_VISIBLE,
                                       15, 100, 60, 20, hwnd, NULL, NULL, NULL);
         SendMessageW(hCurText, WM_SETFONT, (WPARAM)font, TRUE);
         g_hCurBar = CreateWindowExW(0, PROGRESS_CLASSW, NULL,
                                     WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-                                    80, 98, 625, 22, hwnd, (HMENU)ID_CURBAR, NULL, NULL);
+                                    80, 98, 865, 22, hwnd, (HMENU)ID_CURBAR, NULL, NULL);
 
         g_hDetail = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-                                  15, 128, 690, 22, hwnd, (HMENU)ID_DETAIL, NULL, NULL);
+                                  15, 128, 930, 22, hwnd, (HMENU)ID_DETAIL, NULL, NULL);
         SendMessageW(g_hDetail, WM_SETFONT, (WPARAM)font, TRUE);
 
         g_hLog = CreateWindowW(L"LISTBOX", NULL,
                                WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER | LBS_NOINTEGRALHEIGHT,
-                               15, 158, 460, 400, hwnd, (HMENU)ID_LOGLIST, NULL, NULL);
+                               15, 158, 350, 470, hwnd, (HMENU)ID_LOGLIST, NULL, NULL);
         SendMessageW(g_hLog, WM_SETFONT, (WPARAM)font, TRUE);
 
-        for (int i = 0; i < 5; i++) {
+        /* 2.0.2：15 项测试，右侧两列（左 8 右 7）排布 */
+        for (int i = 0; i < MAX_TESTS; i++) {
+            int col = i / 8, row = i % 8;
+            int bx = 380 + col * 285;
+            int by = 158 + row * 58;
             g_hTestBtn[i] = CreateWindowW(L"BUTTON", L"", WS_CHILD | WS_VISIBLE |
                                           BS_PUSHBUTTON | BS_MULTILINE,
-                                          490, 158 + i * 76, 215, 64,
+                                          bx, by, 280, 52,
                                           hwnd, (HMENU)(INT_PTR)(ID_BTN_TEST0 + i), NULL, NULL);
             SendMessageW(g_hTestBtn[i], WM_SETFONT, (WPARAM)font, TRUE);
             update_test_button(i);
         }
 
         g_hClose = CreateWindowW(L"BUTTON", L"关闭", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                 595, 580, 110, 34, hwnd, (HMENU)ID_BTN_CLOSE, NULL, NULL);
+                                 820, 640, 110, 34, hwnd, (HMENU)ID_BTN_CLOSE, NULL, NULL);
         SendMessageW(g_hClose, WM_SETFONT, (WPARAM)font, TRUE);
 
         SetTimer(hwnd, TIMER_TICK, 100, NULL);
@@ -1152,7 +1735,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         log_fmt(L"BDProtect.exe：%s", process_running(L"BDProtect.exe") ? L"正在运行" : L"未运行");
         log_fmt(L"BDMain.exe：%s", process_running(L"BDMain.exe") ? L"正在运行" : L"未运行");
         log_line(L"提示：测试期间 BDProtect 会弹窗，请【不要手动点击】，等它超时按默认值处理；");
-        log_line(L"      只有网络测试需要你手动确认（15 秒内作答）。");
+        log_line(L"      只有网络、行为、读写、勒索、关机这几项需要你确认弹窗是否出现。");
         return 0;
     }
 
@@ -1161,7 +1744,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         return 0;
 
     case WM_COMMAND:
-        if (LOWORD(w) >= ID_BTN_TEST0 && LOWORD(w) < ID_BTN_TEST0 + 5) {
+        if (LOWORD(w) >= ID_BTN_TEST0 && LOWORD(w) < ID_BTN_TEST0 + MAX_TESTS) {
             on_test_button(LOWORD(w) - ID_BTN_TEST0);
         } else if (LOWORD(w) == ID_BTN_CLOSE) {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -1203,6 +1786,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE prev, LPWSTR cmdLine, int show)
             LocalFree(argv);
             return r;
         }
+        if (argc >= 3 && wcscmp(argv[1], L"--hold-write") == 0) {
+            int secs = argc >= 4 ? _wtoi(argv[3]) : 40;
+            int r = hold_write_child(argv[2], secs > 0 ? secs : 40);
+            LocalFree(argv);
+            return r;
+        }
+        if (argc >= 2 && wcscmp(argv[1], L"--noop") == 0) {
+            int secs = argc >= 3 ? _wtoi(argv[2]) : 8;
+            int r = noop_child(secs > 0 ? secs : 8);
+            LocalFree(argv);
+            return r;
+        }
         LocalFree(argv);
     }
 
@@ -1231,7 +1826,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE prev, LPWSTR cmdLine, int show)
     wc.hIcon = LoadIconW(NULL, IDI_APPLICATION);
     RegisterClassExW(&wc);
 
-    int w = 730, h = 670;
+    int w = 980, h = 730;
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
     HWND hwnd = CreateWindowExW(0, L"BDTestToolCls", L"BDProtect 防护测试",
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
